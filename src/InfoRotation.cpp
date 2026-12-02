@@ -17,8 +17,16 @@
 #include <math.h>
 #include <LittleFS.h>
 #include "TFTs.h"
+#include "Backlights.h"
+#include "Clock.h"
+#include "StoredConfig.h"
+#include "SetupPortal.h"
 
 extern TFTs tfts;
+extern StoredConfig stored_config;
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+bool isNightTime(uint8_t current_hour); // main.cpp
+#endif
 extern char UniqueDeviceName[32];
 
 InfoRotation infoRotation;
@@ -44,6 +52,7 @@ struct RotationSettings
   float lat = 50.0755f; // Praha
   float lon = 14.4378f;
   char city[48] = "Praha";
+  uint8_t infoFace = 255; // clock face used for the weather/BTC digits+symbols; 0 = same as the time, 255 = not set yet
 };
 
 struct WeatherData
@@ -91,6 +100,7 @@ static void loadSettings()
   settings.lon = p.getFloat("lon", settings.lon);
   if (p.isKey("city"))
     p.getString("city", settings.city, sizeof(settings.city));
+  settings.infoFace = p.getUChar("iface", settings.infoFace);
   p.end();
 }
 
@@ -109,6 +119,7 @@ static void saveSettings()
   p.putFloat("lat", settings.lat);
   p.putFloat("lon", settings.lon);
   p.putString("city", settings.city);
+  p.putUChar("iface", settings.infoFace);
   p.end();
   Serial.println("Rotation: settings saved.");
 }
@@ -436,8 +447,26 @@ static void drawMinus(int y, int w, int h)
 // Screens
 //----------------------------------------------------------------------------
 
+// Clock face for the info screens: the chosen one, or the time face (0 / invalid).
+static uint8_t infoFaceToUse()
+{
+  const uint8_t f = settings.infoFace;
+  if (f >= 1 && f <= tfts.NumberOfClockFaces)
+    return f;
+  return tfts.current_graphic;
+}
+
+// Temporarily switches tfts.current_graphic so clock face digits/symbols come from the info face.
+struct FaceSwitch
+{
+  uint8_t saved;
+  FaceSwitch() : saved(tfts.current_graphic) { tfts.current_graphic = infoFaceToUse(); }
+  ~FaceSwitch() { tfts.current_graphic = saved; }
+};
+
 void InfoRotation::drawWeather()
 {
+  FaceSwitch faceSwitch;
   WeatherData w;
   portENTER_CRITICAL(&dataMux);
   w = weather;
@@ -515,6 +544,7 @@ void InfoRotation::drawWeather()
 
 void InfoRotation::drawBtc()
 {
+  FaceSwitch faceSwitch;
   BtcData b;
   portENTER_CRITICAL(&dataMux);
   b = btc;
@@ -710,6 +740,20 @@ static void handleStatus()
   rot["weather"] = settings.showWeather;
   rot["btc"] = settings.showBtc;
   doc["face"] = tfts.current_graphic;
+  doc["info_face"] = infoFaceToUse();
+  JsonObject set = doc["settings"].to<JsonObject>();
+  set["brightness"] = tfts.dimming;
+  set["display_on"] = tfts.isEnabled();
+  set["twelve_hour"] = uclock.getTwelveHour();
+  JsonObject led = set["led"].to<JsonObject>();
+  led["power"] = backlights.getPower();
+  led["pattern"] = (int)backlights.getPattern();
+  JsonArray pats = led["patterns"].to<JsonArray>();
+  for (uint8_t i = 0; i < Backlights::num_patterns; i++)
+    pats.add(Backlights::patterns_str[i]);
+  led["hue"] = (int)lroundf(backlights.phaseToHue(backlights.getColorPhase()));
+  led["intensity"] = backlights.getIntensity();
+  led["max_intensity"] = 7;
   JsonArray faces = doc["faces"].to<JsonArray>();
   for (uint8_t i = 1; i <= tfts.NumberOfClockFaces; i++)
     faces.add(tfts.clockFaceToName(i));
@@ -764,8 +808,11 @@ static void handleRotation()
   settings.showBtc = argBool("btc", settings.showBtc);
   if (server.hasArg("seconds"))
     settings.seconds = constrain(server.arg("seconds").toInt(), ROT_MIN_SECONDS, ROT_MAX_SECONDS);
+  if (server.hasArg("info_face"))
+    settings.infoFace = (uint8_t)constrain(server.arg("info_face").toInt(), 0, MAX_CLOCK_FACES);
   portEXIT_CRITICAL(&dataMux);
   saveSettings();
+  infoRotation.redraw();
   handleStatus();
 }
 
@@ -814,6 +861,75 @@ static void handleFace()
   handleStatus(); // reports the old face; the change is applied in the next main loop
 }
 
+static void handleSettings()
+{
+  bool configChanged = false;
+  if (server.hasArg("brightness"))
+  {
+    const uint8_t v = constrain(server.arg("brightness").toInt(), 0, 255);
+    tfts.dimming = v;
+    tfts.ProcessUpdatedDimming();
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+    if (isNightTime(uclock.getHour24()))
+      hax.night_screen_level = v;
+    else
+      hax.day_screen_level = v;
+    hax.markDirty();
+#endif
+  }
+  if (server.hasArg("display"))
+  {
+    const bool on = argBool("display", true);
+    if (on && !tfts.isEnabled())
+    {
+      tfts.enableAllDisplays();
+      infoRotation.redraw();
+    }
+    else if (!on && tfts.isEnabled())
+    {
+      tfts.chip_select.setAll();
+      tfts.fillScreen(TFT_BLACK);
+      tfts.disableAllDisplays();
+    }
+  }
+  if (server.hasArg("twelve_hour"))
+  {
+    uclock.setTwelveHour(argBool("twelve_hour", false));
+    configChanged = true;
+    infoRotation.redraw();
+  }
+  if (server.hasArg("led_power"))
+  {
+    if (argBool("led_power", true))
+      backlights.PowerOn();
+    else
+      backlights.PowerOff();
+  }
+  if (server.hasArg("led_pattern"))
+  {
+    const long p = server.arg("led_pattern").toInt();
+    if (p >= 0 && p < Backlights::num_patterns)
+    {
+      backlights.setPattern(Backlights::patterns(p));
+      configChanged = true;
+    }
+  }
+  if (server.hasArg("led_hue"))
+  {
+    const float hue = constrain(server.arg("led_hue").toFloat(), 0.0f, 360.0f);
+    backlights.setColorPhase(backlights.hueToPhase(hue));
+    configChanged = true;
+  }
+  if (server.hasArg("led_intensity"))
+  {
+    backlights.setIntensity(constrain(server.arg("led_intensity").toInt(), 0, 7));
+    configChanged = true;
+  }
+  if (configChanged)
+    stored_config.save();
+  handleStatus();
+}
+
 static void handleRefresh()
 {
   weatherRefreshRequested = true;
@@ -832,6 +948,7 @@ void InfoRotation::startServerIfPossible()
   server.on("/api/location", HTTP_POST, handleLocation);
   server.on("/api/refresh", HTTP_POST, handleRefresh);
   server.on("/api/face", HTTP_POST, handleFace);
+  server.on("/api/settings", HTTP_POST, handleSettings);
   server.onNotFound([]()
                     { server.send(404, "text/plain", "Not found"); });
   server.begin();
@@ -858,6 +975,8 @@ void InfoRotation::stopServer()
 void InfoRotation::begin()
 {
   loadSettings();
+  if (settings.infoFace == 255)
+    settings.infoFace = (tfts.NumberOfClockFaces >= 10) ? 10 : 0;
   current = SCREEN_TIME;
   screenStartMs = millis();
   xTaskCreatePinnedToCore(fetchTask, "rotFetch", 8192, nullptr, 1, nullptr, 0);
