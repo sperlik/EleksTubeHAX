@@ -20,6 +20,7 @@
 #include "TFTs.h"
 #include "WiFi_WPS.h"
 #include "SetupPortal.h"
+#include "InfoRotation.h"
 
 #ifdef GEOLOCATION_ENABLED
 #include "IPGeolocation_AO.h"
@@ -381,6 +382,9 @@ void setup()
   tfts.fillScreen(TFT_BLACK);
   uclock.loop();
   updateClockDisplay(TFTs::force); // Draw all the clock digits
+#ifdef INFO_ROTATION
+  infoRotation.begin(); // TIME -> WEATHER -> BTC rotation + HTTP API for the companion app
+#endif
   Serial.println("Starting main loop...");
 }
 
@@ -688,7 +692,18 @@ void loop()
   checkDimmingNeeded(); // Night or day time brightness change
 #endif
 
+#ifdef INFO_ROTATION
+  infoRotation.loop(menu.getState() == Menu::idle, tfts.isEnabled());
+  if (infoRotation.showingTime())
+  {
+    if (infoRotation.consumeTimeRedraw())
+      updateClockDisplay(TFTs::force); // back from an info screen: redraw all digits
+    else
+      updateClockDisplay(); // Draw only the changed clock digits!
+  }
+#else
   updateClockDisplay(); // Draw only the changed clock digits!
+#endif
 
 #ifdef GEOLOCATION_ENABLED
   checkUpdateGeoLocNeeded(); // Check if it is time to update geolocation based timezone offset (just once per day)
@@ -931,6 +946,9 @@ void loop()
         if (menu_change != 0)
         { // button was pressed (long press on a one-button clock)
           Serial.println("Web setup request");
+#ifdef INFO_ROTATION
+          infoRotation.stopServer(); // the setup portal needs port 80
+#endif
           runSetupPortal(false); // restarts the clock when finished
         }
         setupMenu();
