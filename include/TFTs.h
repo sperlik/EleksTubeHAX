@@ -8,6 +8,9 @@
 #include <TFT_eSPI.h>
 #include "ChipSelect.h"
 
+// Maximum number of clock faces (image sets 10.bmp..19.bmp, 20.bmp.., ...). File index = face * 10 + digit must fit uint8_t.
+#define MAX_CLOCK_FACES 12
+
 class TFTs : public TFT_eSPI
 {
 public:
@@ -65,6 +68,9 @@ public:
   String clockFaceToName(uint8_t clockFace);
   uint8_t nameToClockFace(String name);
 
+  // Draw a BMP file from LittleFS on the selected display; false if missing or unsupported (CLK builds).
+  bool DrawImageFile(const char *path);
+
 private:
   uint8_t digits[NUM_DIGITS];
   bool TFTsEnabled = false;
@@ -72,6 +78,7 @@ private:
   bool FileExists(const char *path);
   int8_t CountNumberOfClockFaces();
   bool LoadImageIntoBuffer(uint8_t file_index);
+  bool LoadImageFileIntoBuffer(const char *filename);
   void DrawImage(uint8_t file_index);
   uint16_t read16(fs::File &f);
   uint32_t read32(fs::File &f);
@@ -80,7 +87,7 @@ private:
   uint8_t FileInBuffer = 255; // invalid, always load first image
   uint8_t NextFileRequired = 0;
 
-  String patterns_str[9] = {"1", "2", "3", "4", "5", "6", "7", "8", "9"};
+  String patterns_str[MAX_CLOCK_FACES] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"};
   void loadClockFacesNames();
 };
 

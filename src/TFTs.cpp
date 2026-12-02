@@ -93,7 +93,7 @@ void TFTs::loadClockFacesNames()
     Serial.println("ERROR: LittleFS clockfaces.txt not found.");
     return;
   }
-  while (f.available() && i < 9)
+  while (f.available() && i < MAX_CLOCK_FACES)
   {
     patterns_str[i] = f.readStringUntil('\n');
     patterns_str[i].replace("\r", "");
@@ -297,8 +297,8 @@ int8_t TFTs::CountNumberOfClockFaces()
   char filename[10];
 
   Serial.print("Searching for BMP clock files... ");
-  found = 0;
-  for (i = 1; i < 10; i++)
+  found = MAX_CLOCK_FACES; // all slots used if no gap is found
+  for (i = 1; i <= MAX_CLOCK_FACES; i++)
   {
     sprintf(filename, "/%d.bmp", i * 10); // search for files 10.bmp, 20.bmp,...
     if (!FileExists(filename))
@@ -314,12 +314,33 @@ int8_t TFTs::CountNumberOfClockFaces()
 
 bool TFTs::LoadImageIntoBuffer(uint8_t file_index)
 {
-  uint32_t StartTime = millis();
-
-  fs::File bmpFS;
   // Filenames are no bigger than "255.bmp\0"
   char filename[10];
   sprintf(filename, "/%d.bmp", file_index);
+  if (!LoadImageFileIntoBuffer(filename))
+    return false;
+  FileInBuffer = file_index;
+  return true;
+}
+
+// Draw any BMP file from LittleFS on the currently selected display (used by the info rotation mode).
+bool TFTs::DrawImageFile(const char *path)
+{
+  if (!LoadImageFileIntoBuffer(path))
+    return false;
+  FileInBuffer = 255; // buffer no longer holds a clock digit
+  bool oldSwapBytes = getSwapBytes();
+  setSwapBytes(true);
+  pushImage(0, 0, TFT_WIDTH, TFT_HEIGHT, reinterpret_cast<uint16_t *>(UnpackedImageBuffer));
+  setSwapBytes(oldSwapBytes);
+  return true;
+}
+
+bool TFTs::LoadImageFileIntoBuffer(const char *filename)
+{
+  uint32_t StartTime = millis();
+
+  fs::File bmpFS;
 
 #ifdef DEBUG_OUTPUT_IMAGES
   Serial.print("Loading: ");
@@ -464,7 +485,6 @@ bool TFTs::LoadImageIntoBuffer(uint8_t file_index)
       UnpackedImageBuffer[row + y][col + x] = color;
     } // col
   } // row
-  FileInBuffer = file_index;
 
   bmpFS.close();
 #ifdef DEBUG_OUTPUT_IMAGES
@@ -483,8 +503,8 @@ int8_t TFTs::CountNumberOfClockFaces()
   char filename[10];
 
   Serial.print("Searching for CLK clock files... ");
-  found = 0;
-  for (i = 1; i < 10; i++)
+  found = MAX_CLOCK_FACES; // all slots used if no gap is found
+  for (i = 1; i <= MAX_CLOCK_FACES; i++)
   {
     sprintf(filename, "/%d.clk", i * 10); // search for files 10.clk, 20.clk,...
     if (!FileExists(filename))
@@ -671,7 +691,7 @@ String TFTs::clockFaceToName(uint8_t clockFace)
 
 uint8_t TFTs::nameToClockFace(String name)
 {
-  for (int i = 0; i < 9; i++)
+  for (int i = 0; i < MAX_CLOCK_FACES; i++)
   {
     if (patterns_str[i] == name)
     {

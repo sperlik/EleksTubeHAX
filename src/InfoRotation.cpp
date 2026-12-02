@@ -15,6 +15,7 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <math.h>
+#include <LittleFS.h>
 #include "TFTs.h"
 
 extern TFTs tfts;
@@ -297,6 +298,20 @@ static void drawFaceDigit(uint8_t pos, uint8_t value)
   tfts.setDigit(POS[pos], value, TFTs::force);
 }
 
+// Symbol image belonging to the current clock face, e.g. "/8dol.bmp" for face 8.
+// Returns false if the face has no such image -> the caller draws a generic symbol.
+static bool drawFaceSymbol(uint8_t pos, const char *name)
+{
+  char path[24];
+  snprintf(path, sizeof(path), "/%u%s.bmp", (unsigned)tfts.current_graphic, name);
+  if (!LittleFS.exists(path))
+    return false;
+  tfts.chip_select.setDigit(POS[pos]);
+  const bool ok = tfts.DrawImageFile(path);
+  endDraw();
+  return ok;
+}
+
 static void drawBigText(const char *text, uint16_t color, uint8_t size, int y = TFT_HEIGHT / 2)
 {
   tfts.setFreeFont(&FreeSansBold24pt7b);
@@ -450,9 +465,12 @@ void InfoRotation::drawWeather()
   }
   else if (t < 0)
   { // big minus on its own display (-5 -> "-" "5")
-    beginDraw(1);
-    drawMinus(TFT_HEIGHT / 2, 80, 20);
-    endDraw();
+    if (!drawFaceSymbol(1, "min"))
+    {
+      beginDraw(1);
+      drawMinus(TFT_HEIGHT / 2, 80, 20);
+      endDraw();
+    }
   }
   else
   {
@@ -461,11 +479,14 @@ void InfoRotation::drawWeather()
   drawFaceDigit(2, a % 10);
 
   // D4: °C
-  beginDraw(3);
-  tfts.fillCircle(28, 78, 15, COL_TEXT);
-  tfts.fillCircle(28, 78, 9, TFT_BLACK);
-  drawBigText("C", COL_TEXT, 3, 128);
-  endDraw();
+  if (!drawFaceSymbol(3, "degc"))
+  {
+    beginDraw(3);
+    tfts.fillCircle(28, 78, 15, COL_TEXT);
+    tfts.fillCircle(28, 78, 9, TFT_BLACK);
+    drawBigText("C", COL_TEXT, 3, 128);
+    endDraw();
+  }
 
   // D5: humidity icon + value
   beginDraw(4);
@@ -508,7 +529,7 @@ void InfoRotation::drawBtc()
   // D1: hundreds digit, or "$" when the price is below 100K
   if (whole >= 100)
     drawFaceDigit(0, whole / 100);
-  else
+  else if (!drawFaceSymbol(0, "dol"))
   {
     beginDraw(0);
     drawBigText("$", COL_BTC, 3);
@@ -522,15 +543,21 @@ void InfoRotation::drawBtc()
   // D3: ones
   drawFaceDigit(2, whole % 10);
   // D4: decimal point
-  beginDraw(3);
-  tfts.fillCircle(CX, 195, 17, COL_TEXT);
-  endDraw();
+  if (!drawFaceSymbol(3, "dot"))
+  {
+    beginDraw(3);
+    tfts.fillCircle(CX, 195, 17, COL_TEXT);
+    endDraw();
+  }
   // D5: tenths
   drawFaceDigit(4, decimal);
   // D6: "K"
-  beginDraw(5);
-  drawBigText("K", COL_BTC, 3);
-  endDraw();
+  if (!drawFaceSymbol(5, "k"))
+  {
+    beginDraw(5);
+    drawBigText("K", COL_BTC, 3);
+    endDraw();
+  }
 }
 
 //----------------------------------------------------------------------------
