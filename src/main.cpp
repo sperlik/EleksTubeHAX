@@ -694,6 +694,16 @@ void loop()
 
 #ifdef INFO_ROTATION
   infoRotation.loop(menu.getState() == Menu::idle, tfts.isEnabled());
+  {
+    const int8_t face = infoRotation.takeFaceRequest(); // clock face chosen in the companion app
+    if (face > 0)
+    {
+      uclock.setClockGraphicsIdx(face);
+      tfts.current_graphic = uclock.getActiveGraphicIdx();
+      stored_config.save();
+      infoRotation.redraw();
+    }
+  }
   if (infoRotation.showingTime())
   {
     if (infoRotation.consumeTimeRedraw())

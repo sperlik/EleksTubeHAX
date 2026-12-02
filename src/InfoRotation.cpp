@@ -72,6 +72,7 @@ static BtcData btc;
 static portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool weatherRefreshRequested = true;
 static volatile bool btcRefreshRequested = true;
+static volatile int8_t faceRequested = 0;
 static String lastWeatherError;
 static String lastBtcError;
 
@@ -601,6 +602,23 @@ void InfoRotation::showScreen(Screen s)
     drawBtc();
 }
 
+int8_t InfoRotation::takeFaceRequest()
+{
+  const int8_t f = faceRequested;
+  faceRequested = 0;
+  return f;
+}
+
+void InfoRotation::redraw()
+{
+  if (current == SCREEN_TIME)
+    timeRedrawPending = true;
+  else if (current == SCREEN_WEATHER)
+    drawWeather();
+  else
+    drawBtc();
+}
+
 bool InfoRotation::consumeTimeRedraw()
 {
   const bool r = timeRedrawPending;
@@ -649,6 +667,7 @@ static const char ROT_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta c
 input,button{font-size:16px;padding:6px;margin:4px 0}label{display:block;margin:6px 0}
 fieldset{border:1px solid #444;border-radius:8px;margin:12px 0}#res div{cursor:pointer;padding:4px;border-bottom:1px solid #333}</style>
 </head><body><h2>IPSTube – rotace</h2><pre id="st"></pre>
+<fieldset><legend>Ciferník</legend><select id="face" onchange="post('/api/face',{index:face.value})"></select></fieldset>
 <fieldset><legend>Rotace</legend>
 <label><input type="checkbox" id="en"> Zapnuto</label>
 <label>Sekund na obrazovku <input type="number" id="sec" min="3" max="600" style="width:80px"></label>
@@ -659,6 +678,7 @@ fieldset{border:1px solid #444;border-radius:8px;margin:12px 0}#res div{cursor:p
 <script>
 let s={};
 async function load(){s=await (await fetch('/api/status')).json();
+face.innerHTML='';s.faces.forEach((n,i)=>{const o=document.createElement('option');o.value=i+1;o.textContent=(i+1)+' '+n;o.selected=(i+1)==s.face;face.appendChild(o);});
 en.checked=s.rotation.enabled;sec.value=s.rotation.seconds;wx.checked=s.rotation.weather;btc.checked=s.rotation.btc;
 city.textContent=s.location.city+' ('+s.location.lat.toFixed(3)+', '+s.location.lon.toFixed(3)+')';
 st.textContent=JSON.stringify({weather:s.weather,btc:s.btc},null,1);}
@@ -689,6 +709,10 @@ static void handleStatus()
   rot["seconds"] = settings.seconds;
   rot["weather"] = settings.showWeather;
   rot["btc"] = settings.showBtc;
+  doc["face"] = tfts.current_graphic;
+  JsonArray faces = doc["faces"].to<JsonArray>();
+  for (uint8_t i = 1; i <= tfts.NumberOfClockFaces; i++)
+    faces.add(tfts.clockFaceToName(i));
   JsonObject loc = doc["location"].to<JsonObject>();
   loc["city"] = settings.city;
   loc["lat"] = settings.lat;
@@ -776,6 +800,20 @@ static void handleLocation()
   handleStatus();
 }
 
+static void handleFace()
+{
+  const long idx = server.hasArg("index") ? server.arg("index").toInt() : 0;
+  if (idx < 1 || idx > tfts.NumberOfClockFaces)
+  {
+    JsonDocument err;
+    err["error"] = "index out of range";
+    sendJson(400, err);
+    return;
+  }
+  faceRequested = (int8_t)idx;
+  handleStatus(); // reports the old face; the change is applied in the next main loop
+}
+
 static void handleRefresh()
 {
   weatherRefreshRequested = true;
@@ -793,6 +831,7 @@ void InfoRotation::startServerIfPossible()
   server.on("/api/rotation", HTTP_POST, handleRotation);
   server.on("/api/location", HTTP_POST, handleLocation);
   server.on("/api/refresh", HTTP_POST, handleRefresh);
+  server.on("/api/face", HTTP_POST, handleFace);
   server.onNotFound([]()
                     { server.send(404, "text/plain", "Not found"); });
   server.begin();

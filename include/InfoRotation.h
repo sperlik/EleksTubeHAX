@@ -52,6 +52,12 @@ public:
   // The setup portal also uses port 80: stop our web server before the portal starts.
   void stopServer();
 
+  // Clock face change requested via the HTTP API (1..n), 0 = none. Main loop applies it.
+  int8_t takeFaceRequest();
+
+  // Redraw the current screen (e.g. after the clock face changed).
+  void redraw();
+
 private:
   Screen current = SCREEN_TIME;
   uint32_t screenStartMs = 0;
