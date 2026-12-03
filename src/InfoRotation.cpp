@@ -53,7 +53,9 @@ InfoRotation infoRotation;
 struct RotationSettings
 {
   bool enabled = true;
-  uint16_t seconds = 10;   // how long each screen is shown
+  uint16_t seconds = 10;   // how long the time screen is shown (before build 13: every screen)
+  uint16_t secWeather = 10; // how long the weather screen is shown
+  uint16_t secBtc = 10;     // how long the BTC screen is shown
   bool showWeather = true; // the time screen is always part of the rotation
   bool showBtc = true;
   float lat = 50.0755f; // Praha
@@ -116,6 +118,8 @@ static void loadSettings()
     return; // nothing stored yet -> defaults
   settings.enabled = p.getBool("en", settings.enabled);
   settings.seconds = constrain(p.getUShort("sec", settings.seconds), ROT_MIN_SECONDS, ROT_MAX_SECONDS);
+  settings.secWeather = constrain(p.getUShort("secw", settings.seconds), ROT_MIN_SECONDS, ROT_MAX_SECONDS);
+  settings.secBtc = constrain(p.getUShort("secb", settings.seconds), ROT_MIN_SECONDS, ROT_MAX_SECONDS);
   settings.showWeather = p.getBool("wx", settings.showWeather);
   settings.showBtc = p.getBool("btc", settings.showBtc);
   settings.lat = p.getFloat("lat", settings.lat);
@@ -155,6 +159,8 @@ static void saveSettings()
   }
   p.putBool("en", settings.enabled);
   p.putUShort("sec", settings.seconds);
+  p.putUShort("secw", settings.secWeather);
+  p.putUShort("secb", settings.secBtc);
   p.putBool("wx", settings.showWeather);
   p.putBool("btc", settings.showBtc);
   p.putFloat("lat", settings.lat);
@@ -922,7 +928,10 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
     return;
   }
 
-  if (millis() - screenStartMs >= (uint32_t)settings.seconds * 1000UL)
+  const uint16_t screenSec = current == SCREEN_WEATHER ? settings.secWeather
+                             : current == SCREEN_BTC   ? settings.secBtc
+                                                       : settings.seconds;
+  if (millis() - screenStartMs >= (uint32_t)screenSec * 1000UL)
   {
     const Screen next = nextScreen();
     if (next != current)
@@ -991,7 +1000,9 @@ a{color:var(--acc2)}
 
 <section class="card"><h2>Rotace</h2>
 <div class="row"><label>Zapnuto <div class="mut">čas → počasí → Bitcoin</div></label><label class="sw"><input type="checkbox" id="en" onchange="post('/api/rotation',{enabled:b(this)})"><span></span></label></div>
-<div class="row"><label>Každá obrazovka <b id="secv"></b> s<input type="range" id="sec" min="3" max="60" oninput="secv.textContent=this.value" onchange="post('/api/rotation',{seconds:this.value})"></label></div>
+<div class="row"><label>Čas <b id="secv"></b> s<input type="range" id="sec" min="3" max="120" oninput="secv.textContent=this.value" onchange="post('/api/rotation',{seconds_time:this.value})"></label></div>
+<div class="row"><label>Počasí <b id="secwv"></b> s<input type="range" id="secw" min="3" max="120" oninput="secwv.textContent=this.value" onchange="post('/api/rotation',{seconds_weather:this.value})"></label></div>
+<div class="row"><label>Bitcoin <b id="secbv"></b> s<input type="range" id="secb" min="3" max="120" oninput="secbv.textContent=this.value" onchange="post('/api/rotation',{seconds_btc:this.value})"></label></div>
 <div class="row"><label>Počasí</label><label class="sw"><input type="checkbox" id="wxen" onchange="post('/api/rotation',{weather:b(this)})"><span></span></label></div>
 <div class="row"><label>Bitcoin</label><label class="sw"><input type="checkbox" id="btcen" onchange="post('/api/rotation',{btc:b(this)})"><span></span></label></div>
 </section>
@@ -1041,7 +1052,7 @@ const c=s.btc||{};$('btcK').textContent=c.valid?'$'+(Math.round(c.usd/100)/10).t
 $('btcU').textContent=c.valid?Math.round(c.usd).toLocaleString('cs')+' USD':(c.error||'');
 opts($('face'),s.faces||[],s.face,1);
 const fi=s.face_info||[];[['wface',s.weather_face],['bface',s.btc_face]].forEach(([id,cur])=>{$(id).innerHTML='';fi.forEach((f,i)=>{if(!f.symbols)return;const o=document.createElement('option');o.value=i+1;o.textContent=(i+1)+'  '+f.name;o.selected=(i+1)==cur;$(id).appendChild(o);});});
-const r=s.rotation||{};$('en').checked=r.enabled;$('sec').value=r.seconds;$('secv').textContent=r.seconds;$('wxen').checked=r.weather;$('btcen').checked=r.btc;
+const r=s.rotation||{};$('en').checked=r.enabled;$('sec').value=r.seconds;$('secv').textContent=r.seconds;$('secw').value=r.seconds_weather;$('secwv').textContent=r.seconds_weather;$('secb').value=r.seconds_btc;$('secbv').textContent=r.seconds_btc;$('wxen').checked=r.weather;$('btcen').checked=r.btc;
 const t=s.settings||{},l=t.led||{};$('don').checked=t.display_on;$('br').value=t.brightness;$('brv').textContent=Math.round(t.brightness/2.55);
 $('h24').checked=!t.twelve_hour;$('nosec').checked=t.hide_seconds;$('wcol').checked=t.white_colon;$('lon').checked=l.power;opts($('lpat'),l.patterns||[],l.pattern,0);
 $('lrgb').value=(l.color||'#ffffff').toLowerCase();$('li').value=l.intensity;$('liv').textContent=l.intensity;
@@ -1090,7 +1101,10 @@ static void handleStatus()
   doc["pin_set"] = settings.pin[0] != 0;
   JsonObject rot = doc["rotation"].to<JsonObject>();
   rot["enabled"] = settings.enabled;
-  rot["seconds"] = settings.seconds;
+  rot["seconds"] = settings.seconds; // time screen
+  rot["seconds_time"] = settings.seconds;
+  rot["seconds_weather"] = settings.secWeather;
+  rot["seconds_btc"] = settings.secBtc;
   rot["weather"] = settings.showWeather;
   rot["btc"] = settings.showBtc;
   doc["face"] = tfts.current_graphic;
@@ -1220,15 +1234,21 @@ static void handleRotation()
   const bool en = argBool("enabled", settings.enabled);
   const bool wx = argBool("weather", settings.showWeather);
   const bool bt = argBool("btc", settings.showBtc);
-  const uint16_t sec = server.hasArg("seconds")
-                           ? constrain(server.arg("seconds").toInt(), ROT_MIN_SECONDS, ROT_MAX_SECONDS)
-                           : settings.seconds;
+  auto secArg = [](const char *name, uint16_t cur) -> uint16_t
+  { return server.hasArg(name) ? constrain(server.arg(name).toInt(), ROT_MIN_SECONDS, ROT_MAX_SECONDS) : cur; };
+  // "seconds" = all screens (apps before 0.12), the others per screen
+  const uint16_t all = secArg("seconds", 0);
+  const uint16_t secT = secArg("seconds_time", all ? all : settings.seconds);
+  const uint16_t secW = secArg("seconds_weather", all ? all : settings.secWeather);
+  const uint16_t secB = secArg("seconds_btc", all ? all : settings.secBtc);
 
   portENTER_CRITICAL(&dataMux);
   settings.enabled = en;
   settings.showWeather = wx;
   settings.showBtc = bt;
-  settings.seconds = sec;
+  settings.seconds = secT;
+  settings.secWeather = secW;
+  settings.secBtc = secB;
   if (wfOk)
     settings.weatherFace = (uint8_t)wf;
   if (bfOk)
