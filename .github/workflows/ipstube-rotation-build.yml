@@ -53,7 +53,7 @@ jobs:
           mkdir -p _out
           cp .pio/build/IPSTube/FW_*.bin _out/
           # separate images for updates over Wi-Fi (app slot / clock faces)
-          cp .pio/build/IPSTube/firmware.bin _out/ipstube-app.bin
+          cp .pio/build/IPSTube/IPSTube_v*.bin _out/ipstube-app.bin
           cp .pio/build/IPSTube/littlefs.bin _out/ipstube-fs.bin
           ls -la _out .pio/build/IPSTube/*.bin
 
