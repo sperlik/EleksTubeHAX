@@ -46,6 +46,10 @@ public:
   // True while the time screen is shown (main loop then draws the clock digits as usual).
   bool showingTime() const { return current == SCREEN_TIME; }
 
+  // True when the time screen is drawn by this module (seconds hidden: HH : MM + weather icon).
+  // The main loop must then NOT call updateClockDisplay().
+  bool drawsTime() const;
+
   // True once after switching back to the time screen -> main loop must redraw all digits (force).
   bool consumeTimeRedraw();
 
@@ -66,11 +70,17 @@ private:
   uint32_t drawnBtcVersion = 0;
   bool serverStarted = false;
   bool serverStopped = false;
+  bool lastMenuIdle = true;
+  bool lastDisplaysOn = true;
+  bool colonOn = false;
+  int8_t colonSecond = -1;
+  uint32_t timeIconVersion = 0;
 
   Screen nextScreen() const;
   void showScreen(Screen s);
   void drawWeather();
   void drawBtc();
+  void drawTimeNoSeconds(bool force);
   void startServerIfPossible();
 };
 

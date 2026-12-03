@@ -14,6 +14,8 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <math.h>
 #include <LittleFS.h>
 #include "TFTs.h"
@@ -36,6 +38,9 @@ InfoRotation infoRotation;
 //----------------------------------------------------------------------------
 
 #define ROT_NAMESPACE "hax_rot"
+#ifndef ROTATION_BUILD
+#define ROTATION_BUILD 0 // set by the CI workflow (-D ROTATION_BUILD=<run number>), compared by the app
+#endif
 #define ROT_MIN_SECONDS 3
 #define ROT_MAX_SECONDS 600
 #define WEATHER_REFRESH_MS (10UL * 60UL * 1000UL) // 10 minutes
@@ -53,6 +58,8 @@ struct RotationSettings
   float lon = 14.4378f;
   char city[48] = "Praha";
   uint8_t infoFace = 255; // clock face used for the weather/BTC digits+symbols; 0 = same as the time, 255 = not set yet
+  bool hideSeconds = false; // time screen: HH : MM + weather icon instead of HH MM SS
+  char pin[16] = "";        // optional PIN for firmware updates (empty = no PIN)
 };
 
 struct WeatherData
@@ -101,6 +108,9 @@ static void loadSettings()
   if (p.isKey("city"))
     p.getString("city", settings.city, sizeof(settings.city));
   settings.infoFace = p.getUChar("iface", settings.infoFace);
+  settings.hideSeconds = p.getBool("nosec", settings.hideSeconds);
+  if (p.isKey("pin"))
+    p.getString("pin", settings.pin, sizeof(settings.pin));
   p.end();
 }
 
@@ -120,6 +130,8 @@ static void saveSettings()
   p.putFloat("lon", settings.lon);
   p.putString("city", settings.city);
   p.putUChar("iface", settings.infoFace);
+  p.putBool("nosec", settings.hideSeconds);
+  p.putString("pin", settings.pin);
   p.end();
   Serial.println("Rotation: settings saved.");
 }
@@ -592,6 +604,63 @@ void InfoRotation::drawBtc()
 }
 
 //----------------------------------------------------------------------------
+// Time without seconds: D1-D2 hours, D3 blinking colon, D4-D5 minutes, D6 weather icon
+//----------------------------------------------------------------------------
+
+static void drawColon(bool on)
+{
+  // optional per-face images: /<face>col.bmp (on) and /<face>col0.bmp (off)
+  if (drawFaceSymbol(2, on ? "col" : "col0"))
+    return;
+  beginDraw(2);
+  if (on)
+  {
+    tfts.fillCircle(CX, 88, 13, COL_TEXT);
+    tfts.fillCircle(CX, 152, 13, COL_TEXT);
+  }
+  endDraw();
+}
+
+void InfoRotation::drawTimeNoSeconds(bool force)
+{
+  const TFTs::show_t show = force ? TFTs::force : TFTs::yes;
+  tfts.setDigit(POS[0], uclock.getHoursTens(), show);
+  tfts.setDigit(POS[1], uclock.getHoursOnes(), show);
+  tfts.setDigit(POS[3], uclock.getMinutesTens(), show);
+  tfts.setDigit(POS[4], uclock.getMinutesOnes(), show);
+
+  const int8_t sec = uclock.getSecond();
+  if (force || sec != colonSecond)
+  {
+    colonSecond = sec;
+    const bool on = (sec % 2) == 0; // 1 s on, 1 s off
+    if (force || on != colonOn)
+    {
+      colonOn = on;
+      drawColon(on);
+    }
+  }
+
+  if (force || weather.version != timeIconVersion)
+  {
+    timeIconVersion = weather.version;
+    WeatherData w;
+    portENTER_CRITICAL(&dataMux);
+    w = weather;
+    portEXIT_CRITICAL(&dataMux);
+    beginDraw(5);
+    if (w.valid && (millis() - w.fetchedMs) < DATA_MAX_AGE_MS)
+      drawWeatherIcon(w.code, w.isDay, CX, 120);
+    endDraw();
+  }
+}
+
+bool InfoRotation::drawsTime() const
+{
+  return current == SCREEN_TIME && settings.hideSeconds && lastMenuIdle && lastDisplaysOn;
+}
+
+//----------------------------------------------------------------------------
 // Rotation state machine
 //----------------------------------------------------------------------------
 
@@ -662,6 +731,14 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
   if (serverStarted)
     server.handleClient();
 
+  // menu or displays toggled -> the other drawer (main / this module) must repaint everything
+  if (menuIdle != lastMenuIdle || displaysOn != lastDisplaysOn)
+    timeRedrawPending = true;
+  lastMenuIdle = menuIdle;
+  lastDisplaysOn = displaysOn;
+  if (drawsTime())
+    drawTimeNoSeconds(consumeTimeRedraw());
+
   if (!settings.enabled || !menuIdle || !displaysOn)
   {
     if (current != SCREEN_TIME)
@@ -691,33 +768,128 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
 // HTTP API + settings page
 //----------------------------------------------------------------------------
 
-static const char ROT_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8">
+static const char ROT_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="cs"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>IPSTube</title>
-<style>body{font-family:sans-serif;max-width:420px;margin:16px auto;padding:0 12px;background:#111;color:#eee}
-input,button{font-size:16px;padding:6px;margin:4px 0}label{display:block;margin:6px 0}
-fieldset{border:1px solid #444;border-radius:8px;margin:12px 0}#res div{cursor:pointer;padding:4px;border-bottom:1px solid #333}</style>
-</head><body><h2>IPSTube – rotace</h2><pre id="st"></pre>
-<fieldset><legend>Ciferník</legend><select id="face" onchange="post('/api/face',{index:face.value})"></select></fieldset>
-<fieldset><legend>Rotace</legend>
-<label><input type="checkbox" id="en"> Zapnuto</label>
-<label>Sekund na obrazovku <input type="number" id="sec" min="3" max="600" style="width:80px"></label>
-<label><input type="checkbox" id="wx"> Počasí</label><label><input type="checkbox" id="btc"> Bitcoin</label>
-<button onclick="saveRot()">Uložit</button></fieldset>
-<fieldset><legend>Město pro počasí</legend><div id="city"></div>
-<input id="q" placeholder="Hledat město"><button onclick="find()">Hledat</button><div id="res"></div></fieldset>
-<script>
-let s={};
-async function load(){s=await (await fetch('/api/status')).json();
-face.innerHTML='';s.faces.forEach((n,i)=>{const o=document.createElement('option');o.value=i+1;o.textContent=(i+1)+' '+n;o.selected=(i+1)==s.face;face.appendChild(o);});
-en.checked=s.rotation.enabled;sec.value=s.rotation.seconds;wx.checked=s.rotation.weather;btc.checked=s.rotation.btc;
-city.textContent=s.location.city+' ('+s.location.lat.toFixed(3)+', '+s.location.lon.toFixed(3)+')';
-st.textContent=JSON.stringify({weather:s.weather,btc:s.btc},null,1);}
-async function post(u,d){await fetch(u,{method:'POST',body:new URLSearchParams(d)});load();}
-function saveRot(){post('/api/rotation',{enabled:en.checked?1:0,seconds:sec.value,weather:wx.checked?1:0,btc:btc.checked?1:0});}
-async function find(){const r=await (await fetch('https://geocoding-api.open-meteo.com/v1/search?count=8&language=cs&name='+encodeURIComponent(q.value))).json();
-res.innerHTML='';(r.results||[]).forEach(c=>{const d=document.createElement('div');d.textContent=c.name+', '+(c.admin1||'')+', '+(c.country||'');
-d.onclick=()=>{post('/api/location',{lat:c.latitude,lon:c.longitude,name:c.name});res.innerHTML='';};res.appendChild(d);});}
-load();
+<style>
+:root{--bg:#0b0d14;--card:#151a26;--line:#252c3d;--txt:#e8ebf3;--mut:#8a93a8;--acc:#7c4dff;--acc2:#00d1ff;--ok:#2ecc71;--err:#ff5c7a}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at 20% -10%,#24164a 0,transparent 45%),radial-gradient(circle at 110% 10%,#06324a 0,transparent 40%),var(--bg);color:var(--txt);min-height:100vh}
+main{max-width:560px;margin:auto;padding:16px 14px 40px}
+header{display:flex;align-items:center;gap:12px;margin:6px 0 16px}
+.logo{width:44px;height:44px;border-radius:12px;background:linear-gradient(135deg,var(--acc),var(--acc2));display:grid;place-items:center;font-weight:800;font-size:14px;box-shadow:0 0 24px #7c4dff66}
+h1{font-size:20px;margin:0}.sub{color:var(--mut);font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px;margin:12px 0}
+.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--acc2);margin:0 0 10px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}.row label{flex:1}.row label.sw{flex:none}
+.now{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.tile{background:#0f1320;border:1px solid var(--line);border-radius:12px;padding:12px}
+.big{font-size:28px;font-weight:700}.mut{color:var(--mut);font-size:13px}
+select,input[type=text],input[type=number],input[type=password]{background:#0f1320;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:9px 10px;font-size:15px;max-width:100%}
+select{min-width:170px}
+button{background:linear-gradient(135deg,var(--acc),#5a35d6);color:#fff;border:0;border-radius:10px;padding:10px 14px;font-size:15px;font-weight:600;cursor:pointer}
+button.sec{background:#222a3c}button:disabled{opacity:.5}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.sw{position:relative;width:48px;height:28px;flex:none}.sw input{display:none}
+.sw span{position:absolute;inset:0;background:#2a3248;border-radius:28px;transition:.2s;cursor:pointer}
+.sw span:before{content:"";position:absolute;width:22px;height:22px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.sw input:checked+span{background:var(--acc)}.sw input:checked+span:before{transform:translateX(20px)}
+.hue{height:10px;border-radius:6px;background:linear-gradient(90deg,red,#ff0,lime,cyan,blue,#f0f,red);margin-top:6px}
+.dot{width:18px;height:18px;border-radius:50%;display:inline-block;vertical-align:middle;border:2px solid #fff3}
+#res div{padding:9px 6px;border-top:1px solid var(--line);cursor:pointer}#res div:hover{background:#1c2232}
+.bar{height:10px;background:#0f1320;border-radius:6px;overflow:hidden;margin-top:10px}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2))}
+.msg{font-size:14px;margin-top:8px}.ok{color:var(--ok)}.err{color:var(--err)}
+.flex{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+a{color:var(--acc2)}
+</style></head><body><main>
+<header><div class="logo">IPS</div><div><h1 id="dev">IPSTube</h1><div class="sub" id="fw"></div></div></header>
+
+<section class="card"><h2>Právě teď</h2><div class="now">
+<div class="tile"><div class="mut" id="city">Počasí</div><div class="big" id="temp">–</div><div class="mut" id="wx"></div></div>
+<div class="tile"><div class="mut">Bitcoin</div><div class="big" id="btcK">–</div><div class="mut" id="btcU"></div></div>
+</div></section>
+
+<section class="card"><h2>Ciferník</h2>
+<div class="row"><label>Čas</label><select id="face" onchange="post('/api/face',{index:this.value})"></select></div>
+<div class="row"><label>Počasí a BTC</label><select id="iface" onchange="post('/api/rotation',{info_face:this.value})"></select></div>
+</section>
+
+<section class="card"><h2>Rotace</h2>
+<div class="row"><label>Zapnuto <div class="mut">čas → počasí → Bitcoin</div></label><label class="sw"><input type="checkbox" id="en" onchange="post('/api/rotation',{enabled:b(this)})"><span></span></label></div>
+<div class="row"><label>Každá obrazovka <b id="secv"></b> s<input type="range" id="sec" min="3" max="60" oninput="secv.textContent=this.value" onchange="post('/api/rotation',{seconds:this.value})"></label></div>
+<div class="row"><label>Počasí</label><label class="sw"><input type="checkbox" id="wxen" onchange="post('/api/rotation',{weather:b(this)})"><span></span></label></div>
+<div class="row"><label>Bitcoin</label><label class="sw"><input type="checkbox" id="btcen" onchange="post('/api/rotation',{btc:b(this)})"><span></span></label></div>
+</section>
+
+<section class="card"><h2>Město pro počasí</h2>
+<div class="flex"><input type="text" id="q" placeholder="Např. Duchcov" style="flex:1" onkeydown="if(event.key=='Enter')find()"><button onclick="find()">Hledat</button></div>
+<div id="res"></div></section>
+
+<section class="card"><h2>Displej</h2>
+<div class="row"><label>Displeje zapnuté</label><label class="sw"><input type="checkbox" id="don" onchange="post('/api/settings',{display:b(this)})"><span></span></label></div>
+<div class="row"><label>Jas <b id="brv"></b> %<input type="range" id="br" min="10" max="255" oninput="brv.textContent=Math.round(this.value/2.55)" onchange="post('/api/settings',{brightness:this.value})"></label></div>
+<div class="row"><label>24hodinový formát</label><label class="sw"><input type="checkbox" id="h24" onchange="post('/api/settings',{twelve_hour:this.checked?0:1})"><span></span></label></div>
+<div class="row"><label>Skrýt sekundy <div class="mut">HH : MM a ikona počasí</div></label><label class="sw"><input type="checkbox" id="nosec" onchange="post('/api/settings',{hide_seconds:b(this)})"><span></span></label></div>
+</section>
+
+<section class="card"><h2>LED podsvícení</h2>
+<div class="row"><label>LED zapnuté</label><label class="sw"><input type="checkbox" id="lon" onchange="post('/api/settings',{led_power:b(this)})"><span></span></label></div>
+<div class="row"><label>Režim</label><select id="lpat" onchange="post('/api/settings',{led_pattern:this.value})"></select></div>
+<div class="row"><label>Barva <span class="dot" id="hdot"></span><div class="hue"></div><input type="range" id="hue" min="0" max="360" oninput="hdot.style.background='hsl('+this.value+',100%,50%)'" onchange="post('/api/settings',{led_hue:this.value})"></label></div>
+<div class="row"><label>Jas LED <b id="liv"></b> / 7<input type="range" id="li" min="0" max="7" oninput="liv.textContent=this.value" onchange="post('/api/settings',{led_intensity:this.value})"></label></div>
+</section>
+
+<section class="card"><h2>Aktualizace firmwaru</h2>
+<div class="mut" id="otainfo"></div>
+<div class="row"><label>Co aktualizovat</label><select id="target"><option value="app">Program (ipstube-app.bin)</option><option value="fs">Ciferníky (ipstube-fs.bin)</option></select></div>
+<div class="row"><label>Soubor</label><input type="file" id="file" accept=".bin"></div>
+<div class="row" id="pinrow"><label>PIN</label><input type="password" id="pin" placeholder="PIN" style="width:120px"></div>
+<div class="flex" style="margin-top:8px"><button id="upbtn" onclick="upload()">Nahrát do hodin</button><a href="https://github.com/sperlik/EleksTubeHAX/releases" target="_blank">Stáhnout z GitHubu</a></div>
+<div class="bar"><i id="prog"></i></div><div class="msg" id="upmsg"></div>
+</section>
+
+<section class="card"><h2>PIN pro aktualizace</h2>
+<div class="flex"><input type="password" id="newpin" placeholder="Nový PIN (prázdné = bez PINu)" style="flex:1"><button class="sec" onclick="setPin()">Uložit PIN</button></div>
+<div class="msg" id="pinmsg"></div></section>
+</main><script>
+let s={};const $=id=>document.getElementById(id);const b=e=>e.checked?1:0;
+const pats={Dark:'Vypnuto',Test:'Test',Constant:'Stálá barva',Rainbow:'Duha',Pulse:'Pulz',Breath:'Dýchání'};
+function pinv(){return $('pin').value||(()=>{try{return localStorage.getItem('pin')||''}catch(e){return ''}})()}
+function opts(sel,list,val,off){sel.innerHTML='';list.forEach((n,i)=>{const o=document.createElement('option');o.value=i+off;o.textContent=(off?(i+1)+'  ':'')+(pats[n]||n);o.selected=(i+off)==val;sel.appendChild(o);});}
+function render(){$('dev').textContent=s.device||'IPSTube';
+$('fw').textContent='firmware '+s.firmware+(s.build?' · build '+s.build:'')+' · '+location.host;
+const w=s.weather||{};$('city').textContent=(s.location||{}).city||'Počasí';
+$('temp').textContent=w.valid?w.temperature.toFixed(1)+' °C':'–';
+$('wx').textContent=w.valid?('vlhkost '+w.humidity+' % · srážky '+w.precipitation.toFixed(1)+' mm'):(w.error||'');
+const c=s.btc||{};$('btcK').textContent=c.valid?'$'+(Math.round(c.usd/100)/10).toFixed(1)+'K':'–';
+$('btcU').textContent=c.valid?Math.round(c.usd).toLocaleString('cs')+' USD':(c.error||'');
+opts($('face'),s.faces||[],s.face,1);opts($('iface'),s.faces||[],s.info_face,1);
+const r=s.rotation||{};$('en').checked=r.enabled;$('sec').value=r.seconds;$('secv').textContent=r.seconds;$('wxen').checked=r.weather;$('btcen').checked=r.btc;
+const t=s.settings||{},l=t.led||{};$('don').checked=t.display_on;$('br').value=t.brightness;$('brv').textContent=Math.round(t.brightness/2.55);
+$('h24').checked=!t.twelve_hour;$('nosec').checked=t.hide_seconds;$('lon').checked=l.power;opts($('lpat'),l.patterns||[],l.pattern,0);
+$('hue').value=l.hue;$('hdot').style.background='hsl('+l.hue+',100%,50%)';$('li').value=l.intensity;$('liv').textContent=l.intensity;
+$('otainfo').textContent=s.ota?'Aktualizace přes Wi-Fi je dostupná.':'Tato verze běží bez druhého prostoru pro program – nejdřív nahrajte firmware s OTA přes USB.';
+$('upbtn').disabled=!s.ota;$('pinrow').style.display=s.pin_set?'':'none';}
+async function load(){try{s=await (await fetch('/api/status')).json();render();}catch(e){}}
+async function post(u,d){const r=await fetch(u,{method:'POST',body:new URLSearchParams(d)});if(r.ok){s=await r.json();render();}}
+async function find(){const q=$('q').value.trim();if(q.length<2)return;$('res').textContent='Hledám…';
+try{const r=await (await fetch('https://geocoding-api.open-meteo.com/v1/search?count=8&language=cs&name='+encodeURIComponent(q))).json();$('res').innerHTML='';
+(r.results||[]).forEach(c=>{const d=document.createElement('div');d.textContent=[c.name,c.admin1,c.country].filter(x=>x).join(', ');
+d.onclick=()=>{post('/api/location',{lat:c.latitude,lon:c.longitude,name:c.name});$('res').innerHTML='';$('q').value='';};$('res').appendChild(d);});
+if(!(r.results||[]).length)$('res').textContent='Nic nenalezeno.';}catch(e){$('res').textContent='Vyhledávání vyžaduje internet v prohlížeči.';}}
+function upload(){const f=$('file').files[0];if(!f){$('upmsg').textContent='Vyberte soubor .bin';return;}
+const p=pinv();try{if(p)localStorage.setItem('pin',p)}catch(e){}
+const fd=new FormData();fd.append('file',f);const x=new XMLHttpRequest();
+x.open('POST','/api/update?target='+$('target').value+'&pin='+encodeURIComponent(p));
+x.upload.onprogress=e=>{if(e.lengthComputable)$('prog').style.width=(e.loaded/e.total*100)+'%';};
+x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch(e){}
+if(x.status==200){$('upmsg').className='msg ok';$('upmsg').textContent='Hotovo, hodiny se restartují…';setTimeout(()=>location.reload(),15000);}
+else{$('upmsg').className='msg err';$('upmsg').textContent='Chyba: '+(j.error||x.status);$('upbtn').disabled=false;}};
+x.onerror=()=>{$('upmsg').className='msg err';$('upmsg').textContent='Spojení přerušeno';$('upbtn').disabled=false;};
+$('upbtn').disabled=true;$('upmsg').className='msg';$('upmsg').textContent='Nahrávám…';x.send(fd);}
+async function setPin(){const r=await fetch('/api/pin',{method:'POST',body:new URLSearchParams({pin:pinv(),new_pin:$('newpin').value})});
+$('pinmsg').className='msg '+(r.ok?'ok':'err');$('pinmsg').textContent=r.ok?'PIN uložen.':'Špatný současný PIN (zadejte ho v sekci Aktualizace).';
+if(r.ok){try{localStorage.setItem('pin',$('newpin').value)}catch(e){}$('newpin').value='';s=await r.json();render();}}
+load();setInterval(load,30000);
 </script></body></html>)HTML";
 
 static void sendJson(int code, JsonDocument &doc)
@@ -734,6 +906,10 @@ static void handleStatus()
   doc["device"] = UniqueDeviceName;
   doc["firmware"] = FIRMWARE_VERSION;
   doc["rotation_api"] = 1;
+  doc["build"] = ROTATION_BUILD;
+  doc["ota"] = esp_ota_get_running_partition() != nullptr &&
+               esp_ota_get_running_partition()->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY;
+  doc["pin_set"] = settings.pin[0] != 0;
   JsonObject rot = doc["rotation"].to<JsonObject>();
   rot["enabled"] = settings.enabled;
   rot["seconds"] = settings.seconds;
@@ -745,6 +921,7 @@ static void handleStatus()
   set["brightness"] = tfts.dimming;
   set["display_on"] = tfts.isEnabled();
   set["twelve_hour"] = uclock.getTwelveHour();
+  set["hide_seconds"] = settings.hideSeconds;
   JsonObject led = set["led"].to<JsonObject>();
   led["power"] = backlights.getPower();
   led["pattern"] = (int)backlights.getPattern();
@@ -898,6 +1075,12 @@ static void handleSettings()
     configChanged = true;
     infoRotation.redraw();
   }
+  if (server.hasArg("hide_seconds"))
+  {
+    settings.hideSeconds = argBool("hide_seconds", false);
+    saveSettings();
+    infoRotation.redraw();
+  }
   if (server.hasArg("led_power"))
   {
     if (argBool("led_power", true))
@@ -930,6 +1113,130 @@ static void handleSettings()
   handleStatus();
 }
 
+static bool pinOk()
+{
+  return settings.pin[0] == 0 || server.arg("pin") == settings.pin;
+}
+
+static void handlePin()
+{
+  if (!pinOk())
+  {
+    JsonDocument err;
+    err["error"] = "wrong PIN";
+    sendJson(403, err);
+    return;
+  }
+  String np = server.hasArg("new_pin") ? server.arg("new_pin") : String("");
+  np.trim();
+  strlcpy(settings.pin, np.c_str(), sizeof(settings.pin));
+  saveSettings();
+  handleStatus();
+}
+
+// Firmware / filesystem update: POST /api/update?target=app|fs&pin=XXXX, multipart field "file".
+static String otaError;
+static bool otaRunning = false;
+static bool otaFs = false;
+static size_t otaWritten = 0;
+static size_t otaExpected = 0;
+static uint8_t otaShownPercent = 255;
+
+static void otaProgress()
+{
+  uint8_t pct = otaExpected ? (uint8_t)min<size_t>(100, otaWritten * 100 / otaExpected) : 0;
+  if (pct == otaShownPercent)
+    return;
+  otaShownPercent = pct;
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%u%%", pct);
+  beginDraw(2);
+  tfts.setTextFont(4);
+  tfts.setTextDatum(MC_DATUM);
+  tfts.setTextColor(COL_ICON);
+  tfts.drawString(otaFs ? "FACES" : "UPDATE", CX, 70);
+  drawBigText(buf, COL_TEXT, 1, 140);
+  tfts.fillRect(10, 190, (TFT_WIDTH - 20) * pct / 100, 12, COL_ICON);
+  tfts.drawRect(10, 190, TFT_WIDTH - 20, 12, COL_TEXT);
+  endDraw();
+}
+
+static void handleUpdateUpload()
+{
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START)
+  {
+    otaError = "";
+    otaWritten = 0;
+    otaShownPercent = 255;
+    if (!pinOk())
+    {
+      otaError = "wrong PIN";
+      return;
+    }
+    otaFs = server.arg("target") == "fs";
+    otaExpected = server.header("Content-Length").toInt();
+    Serial.printf("OTA: start %s, ~%u bytes\n", otaFs ? "filesystem" : "firmware", (unsigned)otaExpected);
+    if (otaFs)
+      LittleFS.end(); // nothing may read the clock faces while they are rewritten
+    tfts.chip_select.setAll();
+    tfts.fillScreen(TFT_BLACK);
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, otaFs ? U_SPIFFS : U_FLASH))
+    {
+      otaError = Update.errorString();
+      return;
+    }
+    otaRunning = true;
+    otaProgress();
+  }
+  else if (up.status == UPLOAD_FILE_WRITE)
+  {
+    if (!otaRunning || otaError.length())
+      return;
+    if (Update.write(up.buf, up.currentSize) != up.currentSize)
+      otaError = Update.errorString();
+    else
+    {
+      otaWritten += up.currentSize;
+      otaProgress();
+    }
+  }
+  else if (up.status == UPLOAD_FILE_END)
+  {
+    if (otaRunning && !otaError.length() && !Update.end(true))
+      otaError = Update.errorString();
+  }
+  else if (up.status == UPLOAD_FILE_ABORTED)
+  {
+    otaError = "upload aborted";
+    if (otaRunning)
+      Update.abort();
+  }
+}
+
+static void handleUpdateDone()
+{
+  const bool ok = otaRunning && !otaError.length() && Update.isFinished();
+  otaRunning = false;
+  JsonDocument doc;
+  doc["ok"] = ok;
+  doc["written"] = otaWritten;
+  if (!ok)
+  {
+    doc["error"] = otaError.length() ? otaError : String("no file received");
+    if (otaFs)
+      LittleFS.begin();
+    infoRotation.redraw();
+    sendJson(otaError == "wrong PIN" ? 403 : 400, doc);
+    return;
+  }
+  doc["restarting"] = true;
+  sendJson(200, doc);
+  Serial.println("OTA: done, restarting");
+  delay(800);
+  ESP.restart();
+}
+
 static void handleRefresh()
 {
   weatherRefreshRequested = true;
@@ -949,6 +1256,12 @@ void InfoRotation::startServerIfPossible()
   server.on("/api/refresh", HTTP_POST, handleRefresh);
   server.on("/api/face", HTTP_POST, handleFace);
   server.on("/api/settings", HTTP_POST, handleSettings);
+  server.on("/api/pin", HTTP_POST, handlePin);
+  server.on("/api/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+  {
+    static const char *headerKeys[] = {"Content-Length"};
+    server.collectHeaders(headerKeys, 1);
+  }
   server.onNotFound([]()
                     { server.send(404, "text/plain", "Not found"); });
   server.begin();

@@ -704,7 +704,7 @@ void loop()
       infoRotation.redraw();
     }
   }
-  if (infoRotation.showingTime())
+  if (infoRotation.showingTime() && !infoRotation.drawsTime())
   {
     if (infoRotation.consumeTimeRedraw())
       updateClockDisplay(TFTs::force); // back from an info screen: redraw all digits

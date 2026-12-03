@@ -45,13 +45,16 @@ jobs:
 
       - name: Build IPSTube firmware.
         env:
-          PLATFORMIO_BUILD_FLAGS: "-D CREATE_FIRMWAREFILE"
+          PLATFORMIO_BUILD_FLAGS: "-D CREATE_FIRMWAREFILE -D ROTATION_BUILD=${{ github.run_number }}"
         run: pio run --environment IPSTube
 
       - name: Stage binaries.
         run: |
           mkdir -p _out
           cp .pio/build/IPSTube/FW_*.bin _out/
+          # separate images for updates over Wi-Fi (app slot / clock faces)
+          cp .pio/build/IPSTube/firmware.bin _out/ipstube-app.bin
+          cp .pio/build/IPSTube/littlefs.bin _out/ipstube-fs.bin
           ls -la _out .pio/build/IPSTube/*.bin
 
       - name: Publish pre-release.
@@ -62,6 +65,8 @@ jobs:
           prerelease: true
           body: |
             IPSTube (ESP32, H401/H402) firmware with the TIME -> WEATHER -> BTC rotation mode.
-            Combined image: flash from offset 0x0 with esptool (see README, section "Flashing").
+            - FW_IPSTube_*.bin: combined image, flash over USB from offset 0x0 (erases settings).
+            - ipstube-app.bin: program only, update over Wi-Fi (app or http://<clock>/).
+            - ipstube-fs.bin: clock faces only, update over Wi-Fi.
             Commit ${{ github.sha }}.
           files: _out/*.bin
