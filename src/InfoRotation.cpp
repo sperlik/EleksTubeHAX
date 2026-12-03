@@ -59,7 +59,8 @@ struct RotationSettings
   float lat = 50.0755f; // Praha
   float lon = 14.4378f;
   char city[48] = "Praha";
-  uint8_t infoFace = 255; // clock face used for the weather/BTC digits+symbols; 0 = same as the time, 255 = not set yet
+  uint8_t weatherFace = 255; // clock face for the weather screen digits+symbols (255 = not set yet -> default)
+  uint8_t btcFace = 255;     // clock face for the BTC screen digits+symbols
   bool hideSeconds = false; // time screen: HH : MM + weather icon instead of HH MM SS
   bool whiteColon = false;  // always use the plain white colon instead of the clock face colon images
   char pin[16] = "";        // optional PIN for firmware updates (empty = no PIN)
@@ -111,7 +112,9 @@ static void loadSettings()
   settings.lon = p.getFloat("lon", settings.lon);
   if (p.isKey("city"))
     p.getString("city", settings.city, sizeof(settings.city));
-  settings.infoFace = p.getUChar("iface", settings.infoFace);
+  const uint8_t oldInfoFace = p.getUChar("iface", 255); // before build 11 one face for both screens
+  settings.weatherFace = p.getUChar("wface", oldInfoFace);
+  settings.btcFace = p.getUChar("bface", oldInfoFace);
   settings.hideSeconds = p.getBool("nosec", settings.hideSeconds);
   settings.whiteColon = p.getBool("wcol", settings.whiteColon);
   settings.ledRgb = p.getULong("lrgb", settings.ledRgb);
@@ -135,7 +138,8 @@ static void saveSettings()
   p.putFloat("lat", settings.lat);
   p.putFloat("lon", settings.lon);
   p.putString("city", settings.city);
-  p.putUChar("iface", settings.infoFace);
+  p.putUChar("wface", settings.weatherFace);
+  p.putUChar("bface", settings.btcFace);
   p.putBool("nosec", settings.hideSeconds);
   p.putBool("wcol", settings.whiteColon);
   p.putULong("lrgb", settings.ledRgb);
@@ -203,12 +207,18 @@ static void fetchWeather()
     lastWeatherError = "no current data";
     return;
   }
+  // read the JSON first, keep the critical section short (no library calls with interrupts disabled)
+  const float temp = cur["temperature_2m"].as<float>();
+  const int hum = cur["relative_humidity_2m"] | 0;
+  const float prec = cur["precipitation"] | 0.0f;
+  const int code = cur["weather_code"] | 0;
+  const bool day = (cur["is_day"] | 1) != 0;
   portENTER_CRITICAL(&dataMux);
-  weather.temperature = cur["temperature_2m"].as<float>();
-  weather.humidity = cur["relative_humidity_2m"] | 0;
-  weather.precipitation = cur["precipitation"] | 0.0f;
-  weather.code = cur["weather_code"] | 0;
-  weather.isDay = (cur["is_day"] | 1) != 0;
+  weather.temperature = temp;
+  weather.humidity = hum;
+  weather.precipitation = prec;
+  weather.code = code;
+  weather.isDay = day;
   weather.valid = true;
   weather.fetchedMs = millis();
   weather.version++;
@@ -487,28 +497,29 @@ static uint8_t defaultInfoFace()
   return 0;
 }
 
-// Clock face for the info screens: the chosen one if it has symbols, otherwise the default.
+// Clock face for an info screen: the chosen one if it has symbols, otherwise the default.
 // Faces installed from the online library (digits only) are never used here.
-static uint8_t infoFaceToUse()
+static uint8_t infoFaceToUse(uint8_t f)
 {
-  const uint8_t f = settings.infoFace;
   if (f >= 1 && f <= tfts.NumberOfClockFaces && faceHasSymbols(f))
     return f;
   const uint8_t d = defaultInfoFace();
   return d ? d : tfts.current_graphic;
 }
 
-// Temporarily switches tfts.current_graphic so clock face digits/symbols come from the info face.
+static bool validInfoFace(long f) { return f >= 1 && f <= tfts.NumberOfClockFaces && faceHasSymbols((uint8_t)f); }
+
+// Temporarily switches tfts.current_graphic so clock face digits/symbols come from the info screen's face.
 struct FaceSwitch
 {
   uint8_t saved;
-  FaceSwitch() : saved(tfts.current_graphic) { tfts.current_graphic = infoFaceToUse(); }
+  explicit FaceSwitch(uint8_t face) : saved(tfts.current_graphic) { tfts.current_graphic = infoFaceToUse(face); }
   ~FaceSwitch() { tfts.current_graphic = saved; }
 };
 
 void InfoRotation::drawWeather()
 {
-  FaceSwitch faceSwitch;
+  FaceSwitch faceSwitch(settings.weatherFace);
   WeatherData w;
   portENTER_CRITICAL(&dataMux);
   w = weather;
@@ -586,7 +597,7 @@ void InfoRotation::drawWeather()
 
 void InfoRotation::drawBtc()
 {
-  FaceSwitch faceSwitch;
+  FaceSwitch faceSwitch(settings.btcFace);
   BtcData b;
   portENTER_CRITICAL(&dataMux);
   b = btc;
@@ -847,7 +858,8 @@ a{color:var(--acc2)}
 
 <section class="card"><h2>Ciferník</h2>
 <div class="row"><label>Čas</label><select id="face" onchange="post('/api/face',{index:this.value})"></select></div>
-<div class="row"><label>Počasí a BTC</label><select id="iface" onchange="post('/api/rotation',{info_face:this.value})"></select></div>
+<div class="row"><label>Ciferník počasí</label><select id="wface" onchange="post('/api/rotation',{weather_face:this.value})"></select></div>
+<div class="row"><label>Ciferník BTC</label><select id="bface" onchange="post('/api/rotation',{btc_face:this.value})"></select></div>
 </section>
 
 <section class="card"><h2>Rotace</h2>
@@ -901,7 +913,7 @@ $('wx').textContent=w.valid?('vlhkost '+w.humidity+' % · srážky '+w.precipita
 const c=s.btc||{};$('btcK').textContent=c.valid?'$'+(Math.round(c.usd/100)/10).toFixed(1)+'K':'–';
 $('btcU').textContent=c.valid?Math.round(c.usd).toLocaleString('cs')+' USD':(c.error||'');
 opts($('face'),s.faces||[],s.face,1);
-const fi=s.face_info||[];$('iface').innerHTML='';fi.forEach((f,i)=>{if(!f.symbols)return;const o=document.createElement('option');o.value=i+1;o.textContent=(i+1)+'  '+f.name;o.selected=(i+1)==s.info_face;$('iface').appendChild(o);});
+const fi=s.face_info||[];[['wface',s.weather_face],['bface',s.btc_face]].forEach(([id,cur])=>{$(id).innerHTML='';fi.forEach((f,i)=>{if(!f.symbols)return;const o=document.createElement('option');o.value=i+1;o.textContent=(i+1)+'  '+f.name;o.selected=(i+1)==cur;$(id).appendChild(o);});});
 const r=s.rotation||{};$('en').checked=r.enabled;$('sec').value=r.seconds;$('secv').textContent=r.seconds;$('wxen').checked=r.weather;$('btcen').checked=r.btc;
 const t=s.settings||{},l=t.led||{};$('don').checked=t.display_on;$('br').value=t.brightness;$('brv').textContent=Math.round(t.brightness/2.55);
 $('h24').checked=!t.twelve_hour;$('nosec').checked=t.hide_seconds;$('wcol').checked=t.white_colon;$('lon').checked=l.power;opts($('lpat'),l.patterns||[],l.pattern,0);
@@ -955,7 +967,9 @@ static void handleStatus()
   rot["weather"] = settings.showWeather;
   rot["btc"] = settings.showBtc;
   doc["face"] = tfts.current_graphic;
-  doc["info_face"] = infoFaceToUse();
+  doc["info_face"] = infoFaceToUse(settings.weatherFace); // apps before 0.10
+  doc["weather_face"] = infoFaceToUse(settings.weatherFace);
+  doc["btc_face"] = infoFaceToUse(settings.btcFace);
   JsonObject set = doc["settings"].to<JsonObject>();
   set["brightness"] = tfts.dimming;
   set["display_on"] = tfts.isEnabled();
@@ -1040,18 +1054,34 @@ static bool argBool(const char *name, bool current)
 
 static void handleRotation()
 {
+  // Clock face checks read the file system -> must happen outside the critical section
+  // (flash access with interrupts disabled crashed the clock when the style was changed).
+  long wf = -1, bf = -1;
+  if (server.hasArg("info_face")) // both screens (apps before 0.10)
+    wf = bf = server.arg("info_face").toInt();
+  if (server.hasArg("weather_face"))
+    wf = server.arg("weather_face").toInt();
+  if (server.hasArg("btc_face"))
+    bf = server.arg("btc_face").toInt();
+  const bool wfOk = wf >= 0 && validInfoFace(wf);
+  const bool bfOk = bf >= 0 && validInfoFace(bf);
+
+  const bool en = argBool("enabled", settings.enabled);
+  const bool wx = argBool("weather", settings.showWeather);
+  const bool bt = argBool("btc", settings.showBtc);
+  const uint16_t sec = server.hasArg("seconds")
+                           ? constrain(server.arg("seconds").toInt(), ROT_MIN_SECONDS, ROT_MAX_SECONDS)
+                           : settings.seconds;
+
   portENTER_CRITICAL(&dataMux);
-  settings.enabled = argBool("enabled", settings.enabled);
-  settings.showWeather = argBool("weather", settings.showWeather);
-  settings.showBtc = argBool("btc", settings.showBtc);
-  if (server.hasArg("seconds"))
-    settings.seconds = constrain(server.arg("seconds").toInt(), ROT_MIN_SECONDS, ROT_MAX_SECONDS);
-  if (server.hasArg("info_face"))
-  {
-    const long f = server.arg("info_face").toInt();
-    if (f >= 1 && f <= tfts.NumberOfClockFaces && faceHasSymbols(f))
-      settings.infoFace = (uint8_t)f;
-  }
+  settings.enabled = en;
+  settings.showWeather = wx;
+  settings.showBtc = bt;
+  settings.seconds = sec;
+  if (wfOk)
+    settings.weatherFace = (uint8_t)wf;
+  if (bfOk)
+    settings.btcFace = (uint8_t)bf;
   portEXIT_CRITICAL(&dataMux);
   saveSettings();
   infoRotation.redraw();
@@ -1438,11 +1468,19 @@ static void handleFaceDelete()
   else if (cur > k)
     cur--;
   faceRequested = (int8_t)cur;
-  if (settings.infoFace > k && settings.infoFace != 255)
+  bool changed = false;
+  if (settings.weatherFace > k && settings.weatherFace != 255)
   {
-    settings.infoFace--;
-    saveSettings();
+    settings.weatherFace--;
+    changed = true;
   }
+  if (settings.btcFace > k && settings.btcFace != 255)
+  {
+    settings.btcFace--;
+    changed = true;
+  }
+  if (changed)
+    saveSettings();
   handleStatus();
 }
 
@@ -1634,9 +1672,12 @@ void InfoRotation::begin()
     stored_config.save();
     timeRedrawPending = true;
   }
-  if (settings.infoFace == 255 || !faceHasSymbols(settings.infoFace) || settings.infoFace > tfts.NumberOfClockFaces)
+  if (!validInfoFace(settings.weatherFace) || !validInfoFace(settings.btcFace))
   {
-    settings.infoFace = defaultInfoFace();
+    if (!validInfoFace(settings.weatherFace))
+      settings.weatherFace = defaultInfoFace();
+    if (!validInfoFace(settings.btcFace))
+      settings.btcFace = defaultInfoFace();
     saveSettings();
   }
   current = SCREEN_TIME;
