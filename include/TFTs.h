@@ -71,6 +71,14 @@ public:
   // Draw a BMP file from LittleFS on the selected display; false if missing or unsupported (CLK builds).
   bool DrawImageFile(const char *path);
 
+  // Re-scan the clock faces after files were added/removed at runtime (online library).
+  void ReloadClockFaces()
+  {
+    NumberOfClockFaces = CountNumberOfClockFaces();
+    loadClockFacesNames();
+    FileInBuffer = 255; // the buffered image may belong to a renumbered face
+  }
+
 private:
   uint8_t digits[NUM_DIGITS];
   bool TFTsEnabled = false;

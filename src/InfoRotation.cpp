@@ -17,6 +17,7 @@
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <math.h>
+#include <vector>
 #include <LittleFS.h>
 #include "TFTs.h"
 #include "Backlights.h"
@@ -59,6 +60,7 @@ struct RotationSettings
   char city[48] = "Praha";
   uint8_t infoFace = 255; // clock face used for the weather/BTC digits+symbols; 0 = same as the time, 255 = not set yet
   bool hideSeconds = false; // time screen: HH : MM + weather icon instead of HH MM SS
+  bool whiteColon = false;  // always use the plain white colon instead of the clock face colon images
   char pin[16] = "";        // optional PIN for firmware updates (empty = no PIN)
 };
 
@@ -109,6 +111,7 @@ static void loadSettings()
     p.getString("city", settings.city, sizeof(settings.city));
   settings.infoFace = p.getUChar("iface", settings.infoFace);
   settings.hideSeconds = p.getBool("nosec", settings.hideSeconds);
+  settings.whiteColon = p.getBool("wcol", settings.whiteColon);
   if (p.isKey("pin"))
     p.getString("pin", settings.pin, sizeof(settings.pin));
   p.end();
@@ -131,6 +134,7 @@ static void saveSettings()
   p.putString("city", settings.city);
   p.putUChar("iface", settings.infoFace);
   p.putBool("nosec", settings.hideSeconds);
+  p.putBool("wcol", settings.whiteColon);
   p.putString("pin", settings.pin);
   p.end();
   Serial.println("Rotation: settings saved.");
@@ -459,13 +463,35 @@ static void drawMinus(int y, int w, int h)
 // Screens
 //----------------------------------------------------------------------------
 
-// Clock face for the info screens: the chosen one, or the time face (0 / invalid).
+// True if clock face f has the BTC/weather symbol images (e.g. /3dol.bmp).
+static bool faceHasSymbols(uint8_t f)
+{
+  char path[16];
+  snprintf(path, sizeof(path), "/%udol.bmp", (unsigned)f);
+  return LittleFS.exists(path);
+}
+
+// Default style for the info screens: "Neon" if present, else the first face with symbols, else 0.
+static uint8_t defaultInfoFace()
+{
+  for (uint8_t i = 1; i <= tfts.NumberOfClockFaces; i++)
+    if (tfts.clockFaceToName(i) == "Neon" && faceHasSymbols(i))
+      return i;
+  for (uint8_t i = 1; i <= tfts.NumberOfClockFaces; i++)
+    if (faceHasSymbols(i))
+      return i;
+  return 0;
+}
+
+// Clock face for the info screens: the chosen one if it has symbols, otherwise the default.
+// Faces installed from the online library (digits only) are never used here.
 static uint8_t infoFaceToUse()
 {
   const uint8_t f = settings.infoFace;
-  if (f >= 1 && f <= tfts.NumberOfClockFaces)
+  if (f >= 1 && f <= tfts.NumberOfClockFaces && faceHasSymbols(f))
     return f;
-  return tfts.current_graphic;
+  const uint8_t d = defaultInfoFace();
+  return d ? d : tfts.current_graphic;
 }
 
 // Temporarily switches tfts.current_graphic so clock face digits/symbols come from the info face.
@@ -609,8 +635,8 @@ void InfoRotation::drawBtc()
 
 static void drawColon(bool on)
 {
-  // optional per-face images: /<face>col.bmp (on) and /<face>col0.bmp (off)
-  if (drawFaceSymbol(2, on ? "col" : "col0"))
+  // per-face images /<face>col.bmp (on) and /<face>col0.bmp (off); white dots if missing or chosen
+  if (!settings.whiteColon && drawFaceSymbol(2, on ? "col" : "col0"))
     return;
   beginDraw(2);
   if (on)
@@ -829,6 +855,7 @@ a{color:var(--acc2)}
 <div class="row"><label>Jas <b id="brv"></b> %<input type="range" id="br" min="10" max="255" oninput="brv.textContent=Math.round(this.value/2.55)" onchange="post('/api/settings',{brightness:this.value})"></label></div>
 <div class="row"><label>24hodinový formát</label><label class="sw"><input type="checkbox" id="h24" onchange="post('/api/settings',{twelve_hour:this.checked?0:1})"><span></span></label></div>
 <div class="row"><label>Skrýt sekundy <div class="mut">HH : MM a ikona počasí</div></label><label class="sw"><input type="checkbox" id="nosec" onchange="post('/api/settings',{hide_seconds:b(this)})"><span></span></label></div>
+<div class="row"><label>Bílá dvojtečka <div class="mut">jinak podle ciferníku, pokud má vlastní</div></label><label class="sw"><input type="checkbox" id="wcol" onchange="post('/api/settings',{white_colon:b(this)})"><span></span></label></div>
 </section>
 
 <section class="card"><h2>LED podsvícení</h2>
@@ -862,10 +889,11 @@ $('temp').textContent=w.valid?w.temperature.toFixed(1)+' °C':'–';
 $('wx').textContent=w.valid?('vlhkost '+w.humidity+' % · srážky '+w.precipitation.toFixed(1)+' mm'):(w.error||'');
 const c=s.btc||{};$('btcK').textContent=c.valid?'$'+(Math.round(c.usd/100)/10).toFixed(1)+'K':'–';
 $('btcU').textContent=c.valid?Math.round(c.usd).toLocaleString('cs')+' USD':(c.error||'');
-opts($('face'),s.faces||[],s.face,1);opts($('iface'),s.faces||[],s.info_face,1);
+opts($('face'),s.faces||[],s.face,1);
+const fi=s.face_info||[];$('iface').innerHTML='';fi.forEach((f,i)=>{if(!f.symbols)return;const o=document.createElement('option');o.value=i+1;o.textContent=(i+1)+'  '+f.name;o.selected=(i+1)==s.info_face;$('iface').appendChild(o);});
 const r=s.rotation||{};$('en').checked=r.enabled;$('sec').value=r.seconds;$('secv').textContent=r.seconds;$('wxen').checked=r.weather;$('btcen').checked=r.btc;
 const t=s.settings||{},l=t.led||{};$('don').checked=t.display_on;$('br').value=t.brightness;$('brv').textContent=Math.round(t.brightness/2.55);
-$('h24').checked=!t.twelve_hour;$('nosec').checked=t.hide_seconds;$('lon').checked=l.power;opts($('lpat'),l.patterns||[],l.pattern,0);
+$('h24').checked=!t.twelve_hour;$('nosec').checked=t.hide_seconds;$('wcol').checked=t.white_colon;$('lon').checked=l.power;opts($('lpat'),l.patterns||[],l.pattern,0);
 $('hue').value=l.hue;$('hdot').style.background='hsl('+l.hue+',100%,50%)';$('li').value=l.intensity;$('liv').textContent=l.intensity;
 $('otainfo').textContent=s.ota?'Aktualizace přes Wi-Fi je dostupná.':'Tato verze běží bez druhého prostoru pro program – nejdřív nahrajte firmware s OTA přes USB.';
 $('upbtn').disabled=!s.ota;$('pinrow').style.display=s.pin_set?'':'none';}
@@ -922,6 +950,7 @@ static void handleStatus()
   set["display_on"] = tfts.isEnabled();
   set["twelve_hour"] = uclock.getTwelveHour();
   set["hide_seconds"] = settings.hideSeconds;
+  set["white_colon"] = settings.whiteColon;
   JsonObject led = set["led"].to<JsonObject>();
   led["power"] = backlights.getPower();
   led["pattern"] = (int)backlights.getPattern();
@@ -932,8 +961,18 @@ static void handleStatus()
   led["intensity"] = backlights.getIntensity();
   led["max_intensity"] = 7;
   JsonArray faces = doc["faces"].to<JsonArray>();
+  JsonArray faceInfo = doc["face_info"].to<JsonArray>();
   for (uint8_t i = 1; i <= tfts.NumberOfClockFaces; i++)
+  {
     faces.add(tfts.clockFaceToName(i));
+    JsonObject fi = faceInfo.add<JsonObject>();
+    fi["name"] = tfts.clockFaceToName(i);
+    fi["symbols"] = faceHasSymbols(i); // usable for weather/BTC, protected from deletion
+  }
+  doc["face_slots"] = MAX_CLOCK_FACES;
+  JsonObject fsj = doc["fs"].to<JsonObject>();
+  fsj["total"] = LittleFS.totalBytes();
+  fsj["used"] = LittleFS.usedBytes();
   JsonObject loc = doc["location"].to<JsonObject>();
   loc["city"] = settings.city;
   loc["lat"] = settings.lat;
@@ -986,7 +1025,11 @@ static void handleRotation()
   if (server.hasArg("seconds"))
     settings.seconds = constrain(server.arg("seconds").toInt(), ROT_MIN_SECONDS, ROT_MAX_SECONDS);
   if (server.hasArg("info_face"))
-    settings.infoFace = (uint8_t)constrain(server.arg("info_face").toInt(), 0, MAX_CLOCK_FACES);
+  {
+    const long f = server.arg("info_face").toInt();
+    if (f >= 1 && f <= tfts.NumberOfClockFaces && faceHasSymbols(f))
+      settings.infoFace = (uint8_t)f;
+  }
   portEXIT_CRITICAL(&dataMux);
   saveSettings();
   infoRotation.redraw();
@@ -1075,6 +1118,12 @@ static void handleSettings()
     configChanged = true;
     infoRotation.redraw();
   }
+  if (server.hasArg("white_colon"))
+  {
+    settings.whiteColon = argBool("white_colon", false);
+    saveSettings();
+    infoRotation.redraw();
+  }
   if (server.hasArg("hide_seconds"))
   {
     settings.hideSeconds = argBool("hide_seconds", false);
@@ -1110,6 +1159,227 @@ static void handleSettings()
   }
   if (configChanged)
     stored_config.save();
+  handleStatus();
+}
+
+//----------------------------------------------------------------------------
+// Clock faces from the online library: 10 BMP digits uploaded into the next free slot
+//----------------------------------------------------------------------------
+
+#define FACE_NAMES_FILE "/clockfaces.txt"
+#define FACE_MIN_FREE_BYTES (48UL * 1024UL)
+
+static std::vector<String> readFaceNames()
+{
+  std::vector<String> names;
+  File f = LittleFS.open(FACE_NAMES_FILE, "r");
+  while (f && f.available())
+  {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    names.push_back(line);
+  }
+  if (f)
+    f.close();
+  return names;
+}
+
+static void writeFaceNames(const std::vector<String> &names, size_t count)
+{
+  File f = LittleFS.open(FACE_NAMES_FILE, "w");
+  for (size_t i = 0; i < count; i++)
+  {
+    if (i)
+      f.print('\n');
+    f.print(i < names.size() && names[i].length() ? names[i] : String(i + 1));
+  }
+  f.close();
+}
+
+static void reloadFaces()
+{
+  tfts.ReloadClockFaces();
+}
+
+static void faceFilePath(char *buf, size_t len, uint8_t face, uint8_t digit)
+{
+  snprintf(buf, len, "/%u.bmp", (unsigned)(face * 10 + digit));
+}
+
+static void removeFaceFiles(uint8_t face)
+{
+  char p[16];
+  for (uint8_t d = 0; d < 10; d++)
+  {
+    faceFilePath(p, sizeof(p), face, d);
+    if (LittleFS.exists(p))
+      LittleFS.remove(p);
+  }
+}
+
+static void sendError(int code, const char *msg)
+{
+  JsonDocument err;
+  err["error"] = msg;
+  sendJson(code, err);
+}
+
+static File faceUploadFile;
+static String faceUploadError;
+
+// POST /api/face/upload?slot=N&digit=D (multipart "file", BMP). N must be the next free slot.
+static void handleFaceUploadData()
+{
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START)
+  {
+    faceUploadError = "";
+    const long slot = server.arg("slot").toInt();
+    const long digit = server.arg("digit").toInt();
+    if (slot != tfts.NumberOfClockFaces + 1 || slot > MAX_CLOCK_FACES)
+    {
+      faceUploadError = "slot must be the next free clock face";
+      return;
+    }
+    if (digit < 0 || digit > 9)
+    {
+      faceUploadError = "digit must be 0..9";
+      return;
+    }
+    if (LittleFS.totalBytes() - LittleFS.usedBytes() < FACE_MIN_FREE_BYTES)
+    {
+      faceUploadError = "not enough space";
+      return;
+    }
+    char p[16];
+    faceFilePath(p, sizeof(p), slot, digit);
+    faceUploadFile = LittleFS.open(p, "w");
+    if (!faceUploadFile)
+      faceUploadError = "cannot create file";
+  }
+  else if (up.status == UPLOAD_FILE_WRITE)
+  {
+    if (faceUploadFile && faceUploadFile.write(up.buf, up.currentSize) != up.currentSize)
+      faceUploadError = "write failed (storage full?)";
+  }
+  else if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED)
+  {
+    if (faceUploadFile)
+      faceUploadFile.close();
+    if (up.status == UPLOAD_FILE_ABORTED)
+      faceUploadError = "upload aborted";
+  }
+}
+
+static void handleFaceUploadDone()
+{
+  if (faceUploadError.length())
+  {
+    sendError(400, faceUploadError.c_str());
+    return;
+  }
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["free"] = LittleFS.totalBytes() - LittleFS.usedBytes();
+  sendJson(200, doc);
+}
+
+// POST /api/face/commit?slot=N&name=X: all 10 digits present -> register the face and show it.
+static void handleFaceCommit()
+{
+  const long slot = server.arg("slot").toInt();
+  if (slot != tfts.NumberOfClockFaces + 1 || slot > MAX_CLOCK_FACES)
+  {
+    sendError(400, "slot must be the next free clock face");
+    return;
+  }
+  char p[16];
+  for (uint8_t d = 0; d < 10; d++)
+  {
+    faceFilePath(p, sizeof(p), slot, d);
+    if (!LittleFS.exists(p))
+    {
+      sendError(400, "missing digit image");
+      return;
+    }
+  }
+  String name = server.arg("name");
+  name.replace("\n", " ");
+  name.replace("\r", " ");
+  name.trim();
+  if (name.length() > 30)
+    name = name.substring(0, 30);
+  std::vector<String> names = readFaceNames();
+  while (names.size() < (size_t)slot)
+    names.push_back(String(names.size() + 1));
+  names[slot - 1] = name.length() ? name : String("Knihovna ") + String(slot);
+  writeFaceNames(names, slot);
+  reloadFaces();
+  faceRequested = (int8_t)slot; // switch the time display to the new face
+  handleStatus();
+}
+
+// POST /api/face/abort?slot=N: remove the files of an unfinished upload.
+static void handleFaceAbort()
+{
+  const long slot = server.arg("slot").toInt();
+  if (slot > tfts.NumberOfClockFaces && slot <= MAX_CLOCK_FACES)
+    removeFaceFiles(slot);
+  handleStatus();
+}
+
+// POST /api/face/delete?index=K: delete a library face (faces with BTC/weather symbols are protected).
+static void handleFaceDelete()
+{
+  const long k = server.arg("index").toInt();
+  const uint8_t n = tfts.NumberOfClockFaces;
+  if (k < 1 || k > n)
+  {
+    sendError(400, "index out of range");
+    return;
+  }
+  if (faceHasSymbols(k))
+  {
+    sendError(400, "this clock face is protected");
+    return;
+  }
+  removeFaceFiles(k);
+  // move the following faces one slot down so the numbering stays without gaps
+  char from[24], to[24];
+  for (uint8_t j = k + 1; j <= n; j++)
+  {
+    for (uint8_t d = 0; d < 10; d++)
+    {
+      faceFilePath(from, sizeof(from), j, d);
+      faceFilePath(to, sizeof(to), j - 1, d);
+      LittleFS.rename(from, to);
+    }
+    static const char *syms[] = {"dol", "dot", "k", "degc", "min", "col", "col0"};
+    for (const char *sym : syms)
+    {
+      snprintf(from, sizeof(from), "/%u%s.bmp", (unsigned)j, sym);
+      snprintf(to, sizeof(to), "/%u%s.bmp", (unsigned)(j - 1), sym);
+      if (LittleFS.exists(from))
+        LittleFS.rename(from, to);
+    }
+  }
+  std::vector<String> names = readFaceNames();
+  if ((size_t)(k - 1) < names.size())
+    names.erase(names.begin() + (k - 1));
+  writeFaceNames(names, n - 1);
+  reloadFaces();
+  // keep the time display on a valid face
+  uint8_t cur = tfts.current_graphic;
+  if (cur == k)
+    cur = 1;
+  else if (cur > k)
+    cur--;
+  faceRequested = (int8_t)cur;
+  if (settings.infoFace > k && settings.infoFace != 255)
+  {
+    settings.infoFace--;
+    saveSettings();
+  }
   handleStatus();
 }
 
@@ -1255,6 +1525,10 @@ void InfoRotation::startServerIfPossible()
   server.on("/api/location", HTTP_POST, handleLocation);
   server.on("/api/refresh", HTTP_POST, handleRefresh);
   server.on("/api/face", HTTP_POST, handleFace);
+  server.on("/api/face/upload", HTTP_POST, handleFaceUploadDone, handleFaceUploadData);
+  server.on("/api/face/commit", HTTP_POST, handleFaceCommit);
+  server.on("/api/face/abort", HTTP_POST, handleFaceAbort);
+  server.on("/api/face/delete", HTTP_POST, handleFaceDelete);
   server.on("/api/settings", HTTP_POST, handleSettings);
   server.on("/api/pin", HTTP_POST, handlePin);
   server.on("/api/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
@@ -1288,8 +1562,19 @@ void InfoRotation::stopServer()
 void InfoRotation::begin()
 {
   loadSettings();
-  if (settings.infoFace == 255)
-    settings.infoFace = (tfts.NumberOfClockFaces >= 10) ? 10 : 0;
+  // the selected clock face may no longer exist (e.g. after a clock face update) -> fall back to face 1
+  if (uclock.getActiveGraphicIdx() < 1 || uclock.getActiveGraphicIdx() > tfts.NumberOfClockFaces)
+  {
+    uclock.setClockGraphicsIdx(1);
+    tfts.current_graphic = uclock.getActiveGraphicIdx();
+    stored_config.save();
+    timeRedrawPending = true;
+  }
+  if (settings.infoFace == 255 || !faceHasSymbols(settings.infoFace) || settings.infoFace > tfts.NumberOfClockFaces)
+  {
+    settings.infoFace = defaultInfoFace();
+    saveSettings();
+  }
   current = SCREEN_TIME;
   screenStartMs = millis();
   xTaskCreatePinnedToCore(fetchTask, "rotFetch", 8192, nullptr, 1, nullptr, 0);
