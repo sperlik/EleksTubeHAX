@@ -80,11 +80,21 @@ public:
   void setColorPhase(uint16_t phase)
   {
     config->color_phase = phase % max_phase;
+    custom_rgb = NO_CUSTOM_COLOR; // hue chosen (menu buttons, Home Assistant, app) -> back to the hue colors
     pattern_needs_init = true;
   }
+  // Any RGB color (0xRRGGBB) from the app's color picker; used instead of the hue by the constant/pulse/breath patterns.
+  static const uint32_t NO_CUSTOM_COLOR = 0xFFFFFFFFUL;
+  void setCustomColor(uint32_t rgb)
+  {
+    custom_rgb = (rgb == NO_CUSTOM_COLOR) ? rgb : (rgb & 0xFFFFFFUL);
+    pattern_needs_init = true;
+  }
+  uint32_t getCustomColor() { return custom_rgb; }
+  uint32_t currentColor() { return custom_rgb != NO_CUSTOM_COLOR ? custom_rgb : phaseToColor(config->color_phase); }
   void adjustColorPhase(int16_t adj);
   uint16_t getColorPhase() { return config->color_phase; }
-  uint32_t getColor() { return phaseToColor(config->color_phase); }
+  uint32_t getColor() { return currentColor(); }
 
   void setIntensity(uint8_t intensity);
   void adjustIntensity(int16_t adj);
@@ -121,6 +131,8 @@ private:
 #endif
   bool pattern_needs_init;
   bool off;
+
+  uint32_t custom_rgb = NO_CUSTOM_COLOR;
 
   // Pattern configs, get backed up.
   StoredConfig::Config::Backlights *config;

@@ -29,6 +29,7 @@ extern TFTs tfts;
 extern StoredConfig stored_config;
 #if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
 bool isNightTime(uint8_t current_hour); // main.cpp
+void dimmingSettingsChanged();          // main.cpp: applies the night LED level
 #endif
 extern char UniqueDeviceName[32];
 
@@ -62,6 +63,7 @@ struct RotationSettings
   bool hideSeconds = false; // time screen: HH : MM + weather icon instead of HH MM SS
   bool whiteColon = false;  // always use the plain white colon instead of the clock face colon images
   char pin[16] = "";        // optional PIN for firmware updates (empty = no PIN)
+  uint32_t ledRgb = Backlights::NO_CUSTOM_COLOR; // LED color from the app's color picker (0xRRGGBB), or the hue colors
 };
 
 struct WeatherData
@@ -112,6 +114,7 @@ static void loadSettings()
   settings.infoFace = p.getUChar("iface", settings.infoFace);
   settings.hideSeconds = p.getBool("nosec", settings.hideSeconds);
   settings.whiteColon = p.getBool("wcol", settings.whiteColon);
+  settings.ledRgb = p.getULong("lrgb", settings.ledRgb);
   if (p.isKey("pin"))
     p.getString("pin", settings.pin, sizeof(settings.pin));
   p.end();
@@ -135,6 +138,7 @@ static void saveSettings()
   p.putUChar("iface", settings.infoFace);
   p.putBool("nosec", settings.hideSeconds);
   p.putBool("wcol", settings.whiteColon);
+  p.putULong("lrgb", settings.ledRgb);
   p.putString("pin", settings.pin);
   p.end();
   Serial.println("Rotation: settings saved.");
@@ -757,6 +761,13 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
   if (serverStarted)
     server.handleClient();
 
+  // a hue chosen with the clock buttons or from Home Assistant replaces the picked RGB color -> forget it
+  if (backlights.getCustomColor() != settings.ledRgb)
+  {
+    settings.ledRgb = backlights.getCustomColor();
+    saveSettings();
+  }
+
   // menu or displays toggled -> the other drawer (main / this module) must repaint everything
   if (menuIdle != lastMenuIdle || displaysOn != lastDisplaysOn)
     timeRedrawPending = true;
@@ -819,7 +830,7 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 .sw span{position:absolute;inset:0;background:#2a3248;border-radius:28px;transition:.2s;cursor:pointer}
 .sw span:before{content:"";position:absolute;width:22px;height:22px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
 .sw input:checked+span{background:var(--acc)}.sw input:checked+span:before{transform:translateX(20px)}
-.hue{height:10px;border-radius:6px;background:linear-gradient(90deg,red,#ff0,lime,cyan,blue,#f0f,red);margin-top:6px}
+.cpk{width:52px;height:36px;padding:0;border:2px solid #fff3;border-radius:10px;background:none;flex:none;cursor:pointer}
 .dot{width:18px;height:18px;border-radius:50%;display:inline-block;vertical-align:middle;border:2px solid #fff3}
 #res div{padding:9px 6px;border-top:1px solid var(--line);cursor:pointer}#res div:hover{background:#1c2232}
 .bar{height:10px;background:#0f1320;border-radius:6px;overflow:hidden;margin-top:10px}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc),var(--acc2))}
@@ -861,7 +872,7 @@ a{color:var(--acc2)}
 <section class="card"><h2>LED podsvícení</h2>
 <div class="row"><label>LED zapnuté</label><label class="sw"><input type="checkbox" id="lon" onchange="post('/api/settings',{led_power:b(this)})"><span></span></label></div>
 <div class="row"><label>Režim</label><select id="lpat" onchange="post('/api/settings',{led_pattern:this.value})"></select></div>
-<div class="row"><label>Barva <span class="dot" id="hdot"></span><div class="hue"></div><input type="range" id="hue" min="0" max="360" oninput="hdot.style.background='hsl('+this.value+',100%,50%)'" onchange="post('/api/settings',{led_hue:this.value})"></label></div>
+<div class="row"><label>Barva <div class="mut">pro režimy constant, pulse a breath</div></label><input type="color" id="lrgb" class="cpk" onchange="post('/api/settings',{led_rgb:this.value.slice(1)})"></div>
 <div class="row"><label>Jas LED <b id="liv"></b> / 7<input type="range" id="li" min="0" max="7" oninput="liv.textContent=this.value" onchange="post('/api/settings',{led_intensity:this.value})"></label></div>
 </section>
 
@@ -894,7 +905,7 @@ const fi=s.face_info||[];$('iface').innerHTML='';fi.forEach((f,i)=>{if(!f.symbol
 const r=s.rotation||{};$('en').checked=r.enabled;$('sec').value=r.seconds;$('secv').textContent=r.seconds;$('wxen').checked=r.weather;$('btcen').checked=r.btc;
 const t=s.settings||{},l=t.led||{};$('don').checked=t.display_on;$('br').value=t.brightness;$('brv').textContent=Math.round(t.brightness/2.55);
 $('h24').checked=!t.twelve_hour;$('nosec').checked=t.hide_seconds;$('wcol').checked=t.white_colon;$('lon').checked=l.power;opts($('lpat'),l.patterns||[],l.pattern,0);
-$('hue').value=l.hue;$('hdot').style.background='hsl('+l.hue+',100%,50%)';$('li').value=l.intensity;$('liv').textContent=l.intensity;
+$('lrgb').value=(l.color||'#ffffff').toLowerCase();$('li').value=l.intensity;$('liv').textContent=l.intensity;
 $('otainfo').textContent=s.ota?'Aktualizace přes Wi-Fi je dostupná.':'Tato verze běží bez druhého prostoru pro program – nejdřív nahrajte firmware s OTA přes USB.';
 $('upbtn').disabled=!s.ota;$('pinrow').style.display=s.pin_set?'':'none';}
 async function load(){try{s=await (await fetch('/api/status')).json();render();}catch(e){}}
@@ -958,8 +969,19 @@ static void handleStatus()
   for (uint8_t i = 0; i < Backlights::num_patterns; i++)
     pats.add(Backlights::patterns_str[i]);
   led["hue"] = (int)lroundf(backlights.phaseToHue(backlights.getColorPhase()));
+  char rgbHex[8];
+  snprintf(rgbHex, sizeof(rgbHex), "#%06lX", (unsigned long)(backlights.currentColor() & 0xFFFFFFUL));
+  led["color"] = rgbHex;                                                     // color shown by constant/pulse/breath
+  led["custom"] = backlights.getCustomColor() != Backlights::NO_CUSTOM_COLOR; // picked RGB color (else the hue)
   led["intensity"] = backlights.getIntensity();
   led["max_intensity"] = 7;
+  led["pulse_bpm"] = backlights.getPulseRate();
+  led["breath_per_min"] = backlights.getBreathRate();
+  led["rainbow_sec"] = backlights.getRainbowDuration();
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  led["night_dimming"] = hax.night_enabled;
+  led["night_intensity"] = hax.night_backlight_level;
+#endif
   JsonArray faces = doc["faces"].to<JsonArray>();
   JsonArray faceInfo = doc["face_info"].to<JsonArray>();
   for (uint8_t i = 1; i <= tfts.NumberOfClockFaces; i++)
@@ -1152,11 +1174,52 @@ static void handleSettings()
     backlights.setColorPhase(backlights.hueToPhase(hue));
     configChanged = true;
   }
+  if (server.hasArg("led_rgb")) // RRGGBB or #RRGGBB
+  {
+    String v = server.arg("led_rgb");
+    v.trim();
+    if (v.startsWith("#"))
+      v.remove(0, 1);
+    if (v.length() == 6)
+    {
+      char *end = nullptr;
+      const unsigned long rgb = strtoul(v.c_str(), &end, 16);
+      if (end && *end == 0)
+      {
+        backlights.setCustomColor(rgb);
+        settings.ledRgb = backlights.getCustomColor();
+        saveSettings();
+      }
+    }
+  }
   if (server.hasArg("led_intensity"))
   {
     backlights.setIntensity(constrain(server.arg("led_intensity").toInt(), 0, 7));
     configChanged = true;
   }
+  if (server.hasArg("led_pulse_bpm"))
+  {
+    backlights.setPulseRate(constrain(server.arg("led_pulse_bpm").toInt(), 10, 200));
+    configChanged = true;
+  }
+  if (server.hasArg("led_breath_per_min"))
+  {
+    backlights.setBreathRate(constrain(server.arg("led_breath_per_min").toInt(), 2, 60));
+    configChanged = true;
+  }
+  if (server.hasArg("led_rainbow_sec"))
+  {
+    backlights.setRainbowDuration(constrain(server.arg("led_rainbow_sec").toFloat(), 1.0f, 600.0f));
+    configChanged = true;
+  }
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  if (server.hasArg("led_night_intensity"))
+  {
+    hax.night_backlight_level = constrain(server.arg("led_night_intensity").toInt(), 0, 7);
+    hax.markDirty();
+    dimmingSettingsChanged();
+  }
+#endif
   if (configChanged)
     stored_config.save();
   handleStatus();
@@ -1562,6 +1625,7 @@ void InfoRotation::stopServer()
 void InfoRotation::begin()
 {
   loadSettings();
+  backlights.setCustomColor(settings.ledRgb);
   // the selected clock face may no longer exist (e.g. after a clock face update) -> fall back to face 1
   if (uclock.getActiveGraphicIdx() < 1 || uclock.getActiveGraphicIdx() > tfts.NumberOfClockFaces)
   {

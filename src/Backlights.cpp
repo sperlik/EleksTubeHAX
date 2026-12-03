@@ -84,7 +84,7 @@ void Backlights::loop()
   {
     if (pattern_needs_init)
     {
-      fill(phaseToColor(config->color_phase));
+      fill(currentColor());
     }
     if (dimming)
     {
@@ -114,7 +114,7 @@ void Backlights::loop()
 
 void Backlights::pulsePattern()
 {
-  fill(phaseToColor(config->color_phase));
+  fill(currentColor());
 
   float pulse_length_millis = (60.0f * 1000) / config->pulse_bpm;
   float val = 1 + abs(sin(2 * M_PI * millis() / pulse_length_millis)) * 254;
@@ -133,7 +133,7 @@ void Backlights::pulsePattern()
 
 void Backlights::breathPattern()
 {
-  fill(phaseToColor(config->color_phase));
+  fill(currentColor());
 
   // https://sean.voisen.org/blog/2011/10/breathing-led-with-arduino/
   // Avoid a 0 value as it shuts off the LEDs and we have to re-initialize.
