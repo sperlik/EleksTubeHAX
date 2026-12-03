@@ -1037,6 +1037,10 @@ void setupMenu()
 
 bool isNightTime(uint8_t current_hour)
 { // check the actual hour is in the defined "night time"
+#if defined(INFO_ROTATION) && defined(WEB_SETUP_PORTAL)
+  (void)current_hour;
+  return infoRotation.isNightNow(); // minute precision, fixed times or by the sun (set in the app)
+#endif
 #ifdef WEB_SETUP_PORTAL
   if (!hax.night_enabled || NIGHT_START_NOW == DAY_START_NOW)
     return false;
@@ -1054,7 +1058,15 @@ bool isNightTime(uint8_t current_hour)
 void checkDimmingNeeded()
 {                                             // dim the display in the defined night time
   uint8_t current_hour = uclock.getHour24();  // for internal calcs we always use 24h format
+#if defined(INFO_ROTATION) && defined(WEB_SETUP_PORTAL)
+  // night start/end can be any minute (sunset) -> evaluate every minute; still applied only on a day/night change
+  static int16_t minute_old = -1;
+  const int16_t current_minute = current_hour * 60 + uclock.getMinute();
+  isDimmingNeeded = (current_hour != hour_old) || (current_minute != minute_old);
+  minute_old = current_minute;
+#else
   isDimmingNeeded = current_hour != hour_old; // check, if the hour has changed since last loop (from time passing by or from timezone change)
+#endif
   if (isDimmingNeeded)
   {
 #ifdef WEB_SETUP_PORTAL

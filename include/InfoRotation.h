@@ -62,6 +62,10 @@ public:
   // Redraw the current screen (e.g. after the clock face changed).
   void redraw();
 
+  // Night dimming decision with minute precision: fixed times, or after sunset / until sunrise
+  // at the weather location (computed locally from latitude/longitude, no internet needed).
+  bool isNightNow();
+
 private:
   Screen current = SCREEN_TIME;
   uint32_t screenStartMs = 0;

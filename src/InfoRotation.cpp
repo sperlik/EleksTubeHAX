@@ -65,7 +65,17 @@ struct RotationSettings
   bool whiteColon = false;  // always use the plain white colon instead of the clock face colon images
   char pin[16] = "";        // optional PIN for firmware updates (empty = no PIN)
   uint32_t ledRgb = Backlights::NO_CUSTOM_COLOR; // LED color from the app's color picker (0xRRGGBB), or the hue colors
+  // Night dimming times (on/off and the night brightness levels live in hax, shared with Home Assistant)
+  uint8_t nightMode = 0;        // 0 = fixed times, 1 = from sunset
+  uint16_t nightStart = 22 * 60; // fixed start, minutes after midnight
+  uint16_t nightEnd = 7 * 60;    // fixed end (also the "not before" time of morning mode 2)
+  int16_t sunsetOffset = 30;     // minutes after sunset (negative = before)
+  uint8_t morningMode = 2;       // 0 = fixed end, 1 = sunrise, 2 = sunrise but not before nightEnd
+  int16_t sunriseOffset = 0;     // minutes after sunrise
 };
+
+// hax night hours seen at load / last sync: a change from Home Assistant is taken over as fixed times
+static uint8_t seenHaxStart = 255, seenHaxEnd = 255;
 
 struct WeatherData
 {
@@ -118,6 +128,18 @@ static void loadSettings()
   settings.hideSeconds = p.getBool("nosec", settings.hideSeconds);
   settings.whiteColon = p.getBool("wcol", settings.whiteColon);
   settings.ledRgb = p.getULong("lrgb", settings.ledRgb);
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  settings.nightStart = hax.night_start_hour * 60; // defaults: the hours known so far
+  settings.nightEnd = hax.day_start_hour * 60;
+#endif
+  settings.nightMode = p.getUChar("nmode", settings.nightMode) ? 1 : 0;
+  settings.nightStart = p.getUShort("nstart", settings.nightStart) % 1440;
+  settings.nightEnd = p.getUShort("nend", settings.nightEnd) % 1440;
+  settings.sunsetOffset = constrain(p.getShort("soff", settings.sunsetOffset), -180, 240);
+  settings.morningMode = p.getUChar("mmode", settings.morningMode);
+  if (settings.morningMode > 2)
+    settings.morningMode = 2;
+  settings.sunriseOffset = constrain(p.getShort("roff", settings.sunriseOffset), -180, 240);
   if (p.isKey("pin"))
     p.getString("pin", settings.pin, sizeof(settings.pin));
   p.end();
@@ -143,6 +165,12 @@ static void saveSettings()
   p.putBool("nosec", settings.hideSeconds);
   p.putBool("wcol", settings.whiteColon);
   p.putULong("lrgb", settings.ledRgb);
+  p.putUChar("nmode", settings.nightMode);
+  p.putUShort("nstart", settings.nightStart);
+  p.putUShort("nend", settings.nightEnd);
+  p.putShort("soff", settings.sunsetOffset);
+  p.putUChar("mmode", settings.morningMode);
+  p.putShort("roff", settings.sunriseOffset);
   p.putString("pin", settings.pin);
   p.end();
   Serial.println("Rotation: settings saved.");
@@ -474,6 +502,88 @@ static void drawMinus(int y, int w, int h)
 }
 
 //----------------------------------------------------------------------------
+// Night dimming: fixed times or by the sun at the weather location
+//----------------------------------------------------------------------------
+
+// Sunrise/sunset in local minutes after midnight for today (NOAA approximation, about +-2 min).
+// Returns false in polar day/night (no sunrise or sunset today).
+static bool sunTimesToday(int &sunrise, int &sunset)
+{
+  static const uint16_t cum[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  const uint16_t y = uclock.getYear();
+  const uint8_t m = uclock.getMonth(), d = uclock.getDay();
+  if (y < 2020 || m < 1 || m > 12)
+    return false; // time not set yet
+  int n = cum[m - 1] + d;
+  if (m > 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0))
+    n++;
+  const float lat = settings.lat * DEG_TO_RAD, lon = settings.lon;
+  const float g = 2.0f * PI / 365.0f * (n - 1);
+  const float eqtime = 229.18f * (0.000075f + 0.001868f * cosf(g) - 0.032077f * sinf(g) -
+                                  0.014615f * cosf(2 * g) - 0.040849f * sinf(2 * g));
+  const float decl = 0.006918f - 0.399912f * cosf(g) + 0.070257f * sinf(g) - 0.006758f * cosf(2 * g) +
+                     0.000907f * sinf(2 * g) - 0.002697f * cosf(3 * g) + 0.00148f * sinf(3 * g);
+  const float c = cosf(90.833f * DEG_TO_RAD) / (cosf(lat) * cosf(decl)) - tanf(lat) * tanf(decl);
+  if (c < -1.0f || c > 1.0f)
+    return false;
+  const float ha = acosf(c) * RAD_TO_DEG;
+  const int tz = (int)(uclock.getTimeZoneOffset() / 60); // local offset incl. DST, minutes
+  sunrise = (int)lroundf(720.0f - 4.0f * (lon + ha) - eqtime) + tz;
+  sunset = (int)lroundf(720.0f - 4.0f * (lon - ha) - eqtime) + tz;
+  sunrise = ((sunrise % 1440) + 1440) % 1440;
+  sunset = ((sunset % 1440) + 1440) % 1440;
+  return true;
+}
+
+static int wrapMin(int v) { return ((v % 1440) + 1440) % 1440; }
+
+// Today's night window [start, end) in local minutes after midnight.
+static void nightWindowToday(int &start, int &end, int &sunrise, int &sunset, bool &sunOk)
+{
+  sunOk = sunTimesToday(sunrise, sunset);
+  if (!sunOk)
+    sunrise = sunset = -1;
+  start = settings.nightStart;
+  end = settings.nightEnd;
+  if (settings.nightMode == 1 && sunOk)
+  {
+    start = wrapMin(sunset + settings.sunsetOffset);
+    if (settings.morningMode == 1)
+      end = wrapMin(sunrise + settings.sunriseOffset);
+    else if (settings.morningMode == 2)
+      end = max(wrapMin(sunrise + settings.sunriseOffset), (int)settings.nightEnd);
+  }
+}
+
+static void syncNightHoursToHax()
+{
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  hax.night_start_hour = settings.nightStart / 60;
+  hax.day_start_hour = settings.nightEnd / 60;
+  seenHaxStart = hax.night_start_hour;
+  seenHaxEnd = hax.day_start_hour;
+  hax.markDirty();
+#endif
+}
+
+bool InfoRotation::isNightNow()
+{
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  if (!hax.night_enabled)
+    return false;
+#endif
+  int start, end, sunrise, sunset;
+  bool sunOk;
+  nightWindowToday(start, end, sunrise, sunset, sunOk);
+  if (start == end)
+    return false;
+  const int now = uclock.getHour24() * 60 + uclock.getMinute();
+  if (start > end) // across midnight
+    return now >= start || now < end;
+  return now >= start && now < end;
+}
+
+//----------------------------------------------------------------------------
 // Screens
 //----------------------------------------------------------------------------
 
@@ -772,6 +882,23 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
   if (serverStarted)
     server.handleClient();
 
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  // night hours changed from Home Assistant -> use them as the fixed times
+  if (seenHaxStart != hax.night_start_hour || seenHaxEnd != hax.day_start_hour)
+  {
+    if (seenHaxStart != 255)
+    {
+      settings.nightStart = hax.night_start_hour * 60;
+      settings.nightEnd = hax.day_start_hour * 60;
+      settings.nightMode = 0;
+      saveSettings();
+      dimmingSettingsChanged();
+    }
+    seenHaxStart = hax.night_start_hour;
+    seenHaxEnd = hax.day_start_hour;
+  }
+#endif
+
   // a hue chosen with the clock buttons or from Home Assistant replaces the picked RGB color -> forget it
   if (backlights.getCustomColor() != settings.ledRgb)
   {
@@ -995,6 +1122,30 @@ static void handleStatus()
 #if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
   led["night_dimming"] = hax.night_enabled;
   led["night_intensity"] = hax.night_backlight_level;
+#endif
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  {
+    JsonObject nj = doc["night"].to<JsonObject>();
+    int start, end, sunrise, sunset;
+    bool sunOk;
+    nightWindowToday(start, end, sunrise, sunset, sunOk);
+    nj["enabled"] = hax.night_enabled;
+    nj["mode"] = settings.nightMode == 1 ? "sun" : "fixed";
+    nj["start"] = settings.nightStart;
+    nj["end"] = settings.nightEnd;
+    nj["sunset_offset"] = settings.sunsetOffset;
+    nj["morning"] = settings.morningMode == 0 ? "fixed" : (settings.morningMode == 1 ? "sunrise" : "sunrise_not_before");
+    nj["sunrise_offset"] = settings.sunriseOffset;
+    nj["screen_level"] = hax.night_screen_level;
+    nj["day_screen_level"] = hax.day_screen_level;
+    nj["led_level"] = hax.night_backlight_level;
+    nj["sunrise"] = sunrise; // local minutes after midnight, -1 = none today
+    nj["sunset"] = sunset;
+    nj["today_start"] = start;
+    nj["today_end"] = end;
+    nj["active"] = infoRotation.isNightNow();
+    nj["now"] = uclock.getHour24() * 60 + uclock.getMinute();
+  }
 #endif
   JsonArray faces = doc["faces"].to<JsonArray>();
   JsonArray faceInfo = doc["face_info"].to<JsonArray>();
@@ -1484,6 +1635,46 @@ static void handleFaceDelete()
   handleStatus();
 }
 
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+static void handleNight()
+{
+  if (server.hasArg("enabled"))
+    hax.night_enabled = argBool("enabled", hax.night_enabled);
+  if (server.hasArg("mode"))
+    settings.nightMode = server.arg("mode") == "sun" ? 1 : 0;
+  bool timesChanged = false;
+  if (server.hasArg("start"))
+  {
+    settings.nightStart = constrain(server.arg("start").toInt(), 0, 1439);
+    timesChanged = true;
+  }
+  if (server.hasArg("end"))
+  {
+    settings.nightEnd = constrain(server.arg("end").toInt(), 0, 1439);
+    timesChanged = true;
+  }
+  if (server.hasArg("sunset_offset"))
+    settings.sunsetOffset = constrain(server.arg("sunset_offset").toInt(), -180, 240);
+  if (server.hasArg("morning"))
+  {
+    const String m = server.arg("morning");
+    settings.morningMode = m == "fixed" ? 0 : (m == "sunrise" ? 1 : 2);
+  }
+  if (server.hasArg("sunrise_offset"))
+    settings.sunriseOffset = constrain(server.arg("sunrise_offset").toInt(), -180, 240);
+  if (server.hasArg("screen_level"))
+    hax.night_screen_level = constrain(server.arg("screen_level").toInt(), 0, 255);
+  if (server.hasArg("led_level"))
+    hax.night_backlight_level = constrain(server.arg("led_level").toInt(), 0, 7);
+  saveSettings();
+  if (timesChanged)
+    syncNightHoursToHax(); // Home Assistant shows whole hours
+  hax.markDirty();
+  dimmingSettingsChanged(); // re-evaluate night/day now and apply the levels
+  handleStatus();
+}
+#endif
+
 static bool pinOk()
 {
   return settings.pin[0] == 0 || server.arg("pin") == settings.pin;
@@ -1631,6 +1822,9 @@ void InfoRotation::startServerIfPossible()
   server.on("/api/face/abort", HTTP_POST, handleFaceAbort);
   server.on("/api/face/delete", HTTP_POST, handleFaceDelete);
   server.on("/api/settings", HTTP_POST, handleSettings);
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  server.on("/api/night", HTTP_POST, handleNight);
+#endif
   server.on("/api/pin", HTTP_POST, handlePin);
   server.on("/api/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
   {
@@ -1664,6 +1858,11 @@ void InfoRotation::begin()
 {
   loadSettings();
   backlights.setCustomColor(settings.ledRgb);
+#if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
+  seenHaxStart = hax.night_start_hour;
+  seenHaxEnd = hax.day_start_hour;
+  dimmingSettingsChanged(); // night/day may have been evaluated with the defaults before the settings were loaded
+#endif
   // the selected clock face may no longer exist (e.g. after a clock face update) -> fall back to face 1
   if (uclock.getActiveGraphicIdx() < 1 || uclock.getActiveGraphicIdx() > tfts.NumberOfClockFaces)
   {
