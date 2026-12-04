@@ -1025,6 +1025,7 @@ a{color:var(--acc2)}
 </section>
 
 <section class="card"><h2>Město pro počasí</h2>
+<div class="row"><label>Nastaveno</label><b id="curcity">–</b></div>
 <div class="flex"><input type="text" id="q" placeholder="Např. Duchcov" style="flex:1" onkeydown="if(event.key=='Enter')find()"><button onclick="find()">Hledat</button></div>
 <div id="res"></div></section>
 
@@ -1062,7 +1063,7 @@ function pinv(){return $('pin').value||(()=>{try{return localStorage.getItem('pi
 function opts(sel,list,val,off){sel.innerHTML='';list.forEach((n,i)=>{const o=document.createElement('option');o.value=i+off;o.textContent=(off?(i+1)+'  ':'')+(pats[n]||n);o.selected=(i+off)==val;sel.appendChild(o);});}
 function render(){$('dev').textContent=s.device||'IPSTube';
 $('fw').textContent='firmware '+s.firmware+(s.build?' · build '+s.build:'')+' · '+location.host;
-const w=s.weather||{};$('city').textContent=(s.location||{}).city||'Počasí';
+const w=s.weather||{};$('city').textContent=(s.location||{}).city||'Počasí';{const l=s.location||{};$('curcity').textContent=l.city?l.city+' ('+(+l.lat).toFixed(3)+', '+(+l.lon).toFixed(3)+')':'–';}
 $('temp').textContent=w.valid?w.temperature.toFixed(1)+' °C':'–';
 $('wx').textContent=w.valid?('vlhkost '+w.humidity+' % · srážky '+w.precipitation.toFixed(1)+' mm'):(w.error||'');
 const c=s.btc||{};$('btcK').textContent=c.valid?'$'+(Math.round(c.usd/100)/10).toFixed(1)+'K':'–';
