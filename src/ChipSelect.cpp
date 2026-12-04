@@ -208,8 +208,9 @@ void ChipSelect::setDigit(uint8_t digit, bool update_)
 #else
   // Set the actual currentLCD value for the given digit and activate the corresponding LCD
 
-  // first deactivate the current LCD
-  disableDigitCSPins(currentLCD);
+  // first deactivate all LCDs, not only the current one: after setAll() (displays off, OTA, init) the other
+  // CS lines stayed active and the next drawing went to several displays at once (e.g. the colon on D6)
+  disableAllCSPins();
   // store the current
   currentLCD = digit;
   // activate the new one

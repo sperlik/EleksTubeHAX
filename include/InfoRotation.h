@@ -62,6 +62,10 @@ public:
   // Redraw the current screen (e.g. after the clock face changed).
   void redraw();
 
+  // Called at the start of updateClockDisplay(): returns true when this module draws the displays right now
+  // (info screen, or time without seconds) - then the normal 6-digit clock must not be drawn over it.
+  bool interceptClockDraw(bool force);
+
   // Night dimming decision with minute precision: fixed times, or after sunset / until sunrise
   // at the weather location (computed locally from latitude/longitude, no internet needed).
   bool isNightNow();

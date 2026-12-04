@@ -1368,6 +1368,12 @@ void processGeoLocUpdate()
 
 void updateClockDisplay(TFTs::show_t show)
 {
+#ifdef INFO_ROTATION
+  // Day/night switch, power on, time zone change etc. call this with force: in the hide-seconds mode or on
+  // a weather/BTC screen it painted the normal clock over it (seconds on D5/D6 instead of minutes/weather icon).
+  if (infoRotation.interceptClockDraw(show == TFTs::force))
+    return;
+#endif
   // Refresh, starting with seconds.
   tfts.setDigit(SECONDS_ONES, uclock.getSecondsOnes(), show);
   tfts.setDigit(SECONDS_TENS, uclock.getSecondsTens(), show);

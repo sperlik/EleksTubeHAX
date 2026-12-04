@@ -875,6 +875,23 @@ void InfoRotation::redraw()
     drawBtc();
 }
 
+bool InfoRotation::interceptClockDraw(bool force)
+{
+  if (!showingTime())
+  {
+    if (force)
+      redraw(); // e.g. day/night switch while weather/BTC is shown
+    return true;
+  }
+  if (drawsTime())
+  {
+    if (force)
+      timeRedrawPending = true; // repaint the HH:MM layout instead of the 6-digit clock
+    return true;
+  }
+  return false;
+}
+
 bool InfoRotation::consumeTimeRedraw()
 {
   const bool r = timeRedrawPending;
