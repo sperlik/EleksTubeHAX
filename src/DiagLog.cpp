@@ -1,0 +1,406 @@
+#include "DiagLog.h"
+
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
+#include <stdarg.h>
+
+#include "Clock.h"
+
+#ifndef ROTATION_BUILD
+#define ROTATION_BUILD 0
+#endif
+
+static const uint32_t DIAG_MAGIC = 0xD1A6C0DEUL;
+static const uint16_t DIAG_BUF = 3584;           // RTC slow memory holds the newest lines
+static const char *DIAG_FILE = "/diag.log";
+static const uint32_t FLUSH_EVERY_MS = 5UL * 60UL * 1000UL;  // regular save to flash
+static const uint32_t FLUSH_SOON_MS = 5000UL;                // after an important event
+static const uint32_t HEALTH_EVERY_MS = 30UL * 60UL * 1000UL;
+static const uint32_t WDT_TIMEOUT_S = 90;
+
+struct DiagRtc
+{
+  uint32_t magic;
+  uint32_t build;            // firmware build the crumbs belong to (string pointers are only valid in the same build)
+  uint16_t len;
+  const char *crumb[2];      // last activity: [0] main loop, [1] fetch task
+  uint32_t crumbMs[2];       // millis() when it was set
+  uint32_t lastMs;           // millis() of the last log line / crumb (uptime just before a reset)
+  char buf[DIAG_BUF];
+};
+RTC_NOINIT_ATTR static DiagRtc rtc;
+
+static portMUX_TYPE diagMux = portMUX_INITIALIZER_UNLOCKED;
+static bool dirty = false;
+static uint32_t flushDueMs = 0;   // 0 = regular interval
+static uint32_t lastFlushMs = 0;
+static uint32_t lastHealthMs = 0;
+static esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
+static bool rtcWasValid = false;
+static uint32_t bootCount = 0;
+static uint32_t wifiDisconnects = 0;
+static uint8_t lastDisconnectReason = 0;
+static uint16_t disconnectsSinceConnect = 0;
+static bool wdtRunning = false;
+static uint32_t prevUptimeS = 0; // uptime before the reset (only after a software/crash reset)
+static String prevCrumbText;
+
+const char *diagResetReason()
+{
+  switch (resetReason)
+  {
+  case ESP_RST_POWERON:
+    return "zapnutí napájení";
+  case ESP_RST_EXT:
+    return "externí reset";
+  case ESP_RST_SW:
+    return "restart programem";
+  case ESP_RST_PANIC:
+    return "pád programu (panic)";
+  case ESP_RST_INT_WDT:
+    return "watchdog (přerušení)";
+  case ESP_RST_TASK_WDT:
+    return "watchdog – program zamrzl";
+  case ESP_RST_WDT:
+    return "watchdog";
+  case ESP_RST_DEEPSLEEP:
+    return "probuzení";
+  case ESP_RST_BROWNOUT:
+    return "pokles napětí (brownout)";
+  case ESP_RST_SDIO:
+    return "SDIO";
+  default:
+    return "neznámý";
+  }
+}
+
+static const char *resetReasonCode()
+{
+  switch (resetReason)
+  {
+  case ESP_RST_POWERON:
+    return "poweron";
+  case ESP_RST_EXT:
+    return "external";
+  case ESP_RST_SW:
+    return "software";
+  case ESP_RST_PANIC:
+    return "panic";
+  case ESP_RST_INT_WDT:
+    return "int_wdt";
+  case ESP_RST_TASK_WDT:
+    return "task_wdt";
+  case ESP_RST_WDT:
+    return "wdt";
+  case ESP_RST_BROWNOUT:
+    return "brownout";
+  default:
+    return "other";
+  }
+}
+
+// Append text (already formatted) to the RTC buffer, dropping the oldest lines when full.
+static void appendRaw(const char *text, size_t n)
+{
+  if (n >= DIAG_BUF)
+  {
+    text += n - (DIAG_BUF - 1);
+    n = DIAG_BUF - 1;
+  }
+  portENTER_CRITICAL(&diagMux);
+  if (rtc.len + n > DIAG_BUF)
+  {
+    // drop whole lines from the start until there is room (+ some slack)
+    const size_t need = rtc.len + n - DIAG_BUF + DIAG_BUF / 8; // always > 0
+    size_t cut = need < rtc.len ? need : rtc.len;
+    while (cut < rtc.len && rtc.buf[cut - 1] != '\n')
+      cut++;
+    memmove(rtc.buf, rtc.buf + cut, rtc.len - cut);
+    rtc.len -= cut;
+  }
+  memcpy(rtc.buf + rtc.len, text, n);
+  rtc.len += n;
+  rtc.lastMs = millis();
+  portEXIT_CRITICAL(&diagMux);
+}
+
+static int timePrefix(char *out, size_t size)
+{
+  if (uclock.getYear() >= 2020)
+    return snprintf(out, size, "%02u.%02u. %02u:%02u:%02u ", uclock.getDay(), uclock.getMonth(), uclock.getHour24(),
+                    uclock.getMinute(), uclock.getSecond());
+  return snprintf(out, size, "+%lus ", (unsigned long)(millis() / 1000UL));
+}
+
+static void vlog(bool important, const char *fmt, va_list ap)
+{
+  char line[192];
+  int p = timePrefix(line, sizeof(line));
+  if (p < 0 || p >= (int)sizeof(line))
+    p = 0;
+  int n = vsnprintf(line + p, sizeof(line) - p - 1, fmt, ap);
+  if (n < 0)
+    n = 0;
+  size_t len = strnlen(line, sizeof(line) - 2);
+  line[len++] = '\n';
+  line[len] = 0;
+  Serial.print("[diag] ");
+  Serial.print(line);
+  appendRaw(line, len);
+  dirty = true;
+  if (important)
+  {
+    const uint32_t due = millis() + FLUSH_SOON_MS;
+    if (flushDueMs == 0 || (int32_t)(due - flushDueMs) < 0)
+      flushDueMs = due ? due : 1;
+  }
+}
+
+void diagLog(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  vlog(false, fmt, ap);
+  va_end(ap);
+}
+
+void diagLogImportant(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  vlog(true, fmt, ap);
+  va_end(ap);
+}
+
+void diagCrumb(uint8_t task, const char *what)
+{
+  if (task > 1)
+    return;
+  rtc.crumb[task] = what;
+  rtc.crumbMs[task] = millis();
+  rtc.lastMs = millis();
+}
+
+void diagBegin()
+{
+  resetReason = esp_reset_reason();
+  rtcWasValid = rtc.magic == DIAG_MAGIC && rtc.len <= DIAG_BUF && resetReason != ESP_RST_POWERON &&
+                resetReason != ESP_RST_BROWNOUT;
+  if (rtcWasValid)
+  {
+    prevUptimeS = rtc.lastMs / 1000UL;
+    if (rtc.build == (uint32_t)ROTATION_BUILD)
+    {
+      // pointers are string literals of this same firmware -> still valid
+      char tmp[160];
+      snprintf(tmp, sizeof(tmp), "loop: %s (%lu s before the end), fetch: %s (%lu s before the end)",
+               rtc.crumb[0] ? rtc.crumb[0] : "-",
+               (unsigned long)((rtc.lastMs - rtc.crumbMs[0]) / 1000UL),
+               rtc.crumb[1] ? rtc.crumb[1] : "-",
+               (unsigned long)((rtc.lastMs - rtc.crumbMs[1]) / 1000UL));
+      prevCrumbText = tmp;
+    }
+  }
+  else
+  {
+    memset(&rtc, 0, sizeof(rtc));
+    rtc.magic = DIAG_MAGIC;
+  }
+  rtc.build = ROTATION_BUILD;
+  rtc.crumb[0] = rtc.crumb[1] = nullptr;
+  rtc.crumbMs[0] = rtc.crumbMs[1] = 0;
+}
+
+void diagFsReady()
+{
+  {
+    Preferences p;
+    if (p.begin("hax_diag", false))
+    {
+      bootCount = p.getUInt("boots", 0) + 1;
+      p.putUInt("boots", bootCount);
+      p.end();
+    }
+  }
+
+  if (!rtcWasValid)
+  {
+    // power cut: the RTC buffer is gone -> put the saved history in front of what was logged since boot
+    File f = LittleFS.open(DIAG_FILE, "r");
+    if (f)
+    {
+      const size_t size = f.size();
+      const size_t room = DIAG_BUF - DIAG_BUF / 4; // keep space for the new lines
+      if (size > 0)
+      {
+        char *old = (char *)malloc(room);
+        if (old)
+        {
+          if (size > room)
+            f.seek(size - room);
+          size_t n = f.read((uint8_t *)old, room);
+          // start at a line boundary
+          size_t start = 0;
+          if (size > room)
+          {
+            while (start < n && old[start] != '\n')
+              start++;
+            if (start < n)
+              start++;
+          }
+          char *cur = (char *)malloc(DIAG_BUF);
+          if (cur)
+          {
+            portENTER_CRITICAL(&diagMux);
+            size_t curLen = rtc.len;
+            memcpy(cur, rtc.buf, curLen);
+            portEXIT_CRITICAL(&diagMux);
+            rtc.len = 0;
+            appendRaw(old + start, n - start);
+            static const char sep[] = "---- power was cut ----\n";
+            appendRaw(sep, sizeof(sep) - 1);
+            appendRaw(cur, curLen);
+            free(cur);
+          }
+          free(old);
+        }
+      }
+      f.close();
+    }
+  }
+
+  diagLogImportant("START build %d, boot #%lu, reset reason: %s, free heap %u B", (int)ROTATION_BUILD,
+                   (unsigned long)bootCount, resetReasonCode(), (unsigned)ESP.getFreeHeap());
+  if (rtcWasValid)
+    diagLog("before the reset: up %lu s; last activity: %s", (unsigned long)prevUptimeS,
+            prevCrumbText.length() ? prevCrumbText.c_str() : "(other build - unknown)");
+  lastHealthMs = millis();
+  lastFlushMs = millis();
+}
+
+void diagFlushNow()
+{
+  char *copy = (char *)malloc(DIAG_BUF);
+  if (!copy)
+    return;
+  portENTER_CRITICAL(&diagMux);
+  const size_t n = rtc.len;
+  memcpy(copy, rtc.buf, n);
+  portEXIT_CRITICAL(&diagMux);
+  File f = LittleFS.open(DIAG_FILE, "w");
+  if (f)
+  {
+    f.write((const uint8_t *)copy, n);
+    f.close();
+  }
+  free(copy);
+  dirty = false;
+  flushDueMs = 0;
+  lastFlushMs = millis();
+}
+
+void diagLoop()
+{
+  const uint32_t now = millis();
+  if (now - lastHealthMs >= HEALTH_EVERY_MS)
+  {
+    lastHealthMs = now;
+    diagLog("health: up %lu min, heap %u B (min %u, block %u), Wi-Fi %s %d dBm", (unsigned long)(now / 60000UL),
+            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+            WiFi.isConnected() ? "OK" : "DOWN", WiFi.isConnected() ? (int)WiFi.RSSI() : 0);
+  }
+  if (!dirty)
+    return;
+  if ((flushDueMs && (int32_t)(now - flushDueMs) >= 0) || now - lastFlushMs >= FLUSH_EVERY_MS)
+    diagFlushNow();
+}
+
+void diagWifiConnected(const char *ip, int rssi)
+{
+  if (disconnectsSinceConnect > 1)
+    diagLogImportant("Wi-Fi connected (%s, %d dBm) after %u failed attempts", ip, rssi, disconnectsSinceConnect);
+  else
+    diagLog("Wi-Fi connected (%s, %d dBm)", ip, rssi);
+  disconnectsSinceConnect = 0;
+}
+
+void diagWifiDisconnected(uint8_t reason)
+{
+  wifiDisconnects++;
+  lastDisconnectReason = reason;
+  // log the first disconnect, then only every 20th attempt (reconnect tries repeat this event)
+  if (disconnectsSinceConnect == 0 || disconnectsSinceConnect % 20 == 0)
+    diagLogImportant("Wi-Fi disconnected, reason code %u (attempt %u)", reason, disconnectsSinceConnect + 1);
+  disconnectsSinceConnect++;
+}
+
+String diagLogText()
+{
+  String s;
+  char *copy = (char *)malloc(DIAG_BUF + 1);
+  if (!copy)
+    return "out of memory\n";
+  portENTER_CRITICAL(&diagMux);
+  const size_t n = rtc.len;
+  memcpy(copy, rtc.buf, n);
+  portEXIT_CRITICAL(&diagMux);
+  copy[n] = 0;
+  s = copy;
+  free(copy);
+  return s;
+}
+
+void diagClear()
+{
+  portENTER_CRITICAL(&diagMux);
+  rtc.len = 0;
+  portEXIT_CRITICAL(&diagMux);
+  diagLogImportant("log cleared");
+}
+
+void diagStatus(JsonObject o)
+{
+  o["reset_reason"] = diagResetReason();
+  o["reset_code"] = resetReasonCode();
+  o["boots"] = bootCount;
+  o["uptime_s"] = millis() / 1000UL;
+  if (rtcWasValid)
+    o["previous_uptime_s"] = prevUptimeS;
+  if (prevCrumbText.length())
+    o["previous_activity"] = prevCrumbText;
+  o["heap_free"] = ESP.getFreeHeap();
+  o["heap_min"] = ESP.getMinFreeHeap();
+  o["heap_max_block"] = ESP.getMaxAllocHeap();
+  o["wifi_connected"] = WiFi.isConnected();
+  o["rssi"] = WiFi.isConnected() ? WiFi.RSSI() : 0;
+  o["wifi_disconnects"] = wifiDisconnects;
+  o["last_disconnect_reason"] = lastDisconnectReason;
+  o["watchdog_s"] = wdtRunning ? WDT_TIMEOUT_S : 0;
+  o["activity"] = rtc.crumb[0] ? rtc.crumb[0] : "-";
+  o["fetch_activity"] = rtc.crumb[1] ? rtc.crumb[1] : "-";
+  o["log_bytes"] = rtc.len;
+}
+
+void diagWatchdogStart()
+{
+  // Re-configure the task watchdog: long timeout, and a panic (= restart) instead of only a message.
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);
+  enableLoopWDT(); // loopTask is fed automatically before every loop() call
+  wdtRunning = true;
+}
+
+void diagWatchdogPause()
+{
+  if (wdtRunning)
+    disableLoopWDT();
+  wdtRunning = false;
+}
+
+void diagWatchdogFeed()
+{
+  if (wdtRunning)
+    esp_task_wdt_reset();
+}

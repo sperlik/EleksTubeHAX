@@ -24,6 +24,7 @@
 #include "Clock.h"
 #include "StoredConfig.h"
 #include "SetupPortal.h"
+#include "DiagLog.h"
 
 extern TFTs tfts;
 extern StoredConfig stored_config;
@@ -303,6 +304,7 @@ static void fetchTask(void *)
 {
   uint32_t lastWeatherTry = 0, lastBtcTry = 0;
   bool weatherTried = false, btcTried = false;
+  String loggedWeatherError = "~", loggedBtcError = "~"; // log only changes (first result too)
   for (;;)
   {
     if (WiFi.status() == WL_CONNECTED && settings.enabled)
@@ -316,7 +318,17 @@ static void fetchTask(void *)
           weatherRefreshRequested = false;
           weatherTried = true;
           lastWeatherTry = now;
+          diagCrumb(1, "weather download");
           fetchWeather();
+          diagCrumb(1, "waiting");
+          if (lastWeatherError != loggedWeatherError)
+          {
+            if (lastWeatherError.length())
+              diagLogImportant("weather: ERROR %s", lastWeatherError.c_str());
+            else
+              diagLog("weather: OK (%.1f C)", weather.temperature);
+            loggedWeatherError = lastWeatherError;
+          }
         }
       }
       if (settings.showBtc)
@@ -327,7 +339,17 @@ static void fetchTask(void *)
           btcRefreshRequested = false;
           btcTried = true;
           lastBtcTry = millis();
+          diagCrumb(1, "BTC download");
           fetchBtc();
+          diagCrumb(1, "waiting");
+          if (lastBtcError != loggedBtcError)
+          {
+            if (lastBtcError.length())
+              diagLogImportant("BTC: ERROR %s", lastBtcError.c_str());
+            else
+              diagLog("BTC: OK (%.0f USD)", btc.usd);
+            loggedBtcError = lastBtcError;
+          }
         }
       }
     }
@@ -635,6 +657,7 @@ struct FaceSwitch
 
 void InfoRotation::drawWeather()
 {
+  diagCrumb(0, "draw weather");
   FaceSwitch faceSwitch(settings.weatherFace);
   WeatherData w;
   portENTER_CRITICAL(&dataMux);
@@ -713,6 +736,7 @@ void InfoRotation::drawWeather()
 
 void InfoRotation::drawBtc()
 {
+  diagCrumb(0, "draw BTC");
   FaceSwitch faceSwitch(settings.btcFace);
   BtcData b;
   portENTER_CRITICAL(&dataMux);
@@ -903,7 +927,11 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
 {
   startServerIfPossible();
   if (serverStarted)
+  {
+    diagCrumb(0, "web request");
     server.handleClient();
+    diagCrumb(0, "rotation");
+  }
 
 #if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
   // night hours changed from Home Assistant -> use them as the fixed times
@@ -935,7 +963,11 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
   lastMenuIdle = menuIdle;
   lastDisplaysOn = displaysOn;
   if (drawsTime())
+  {
+    diagCrumb(0, "draw time HH:MM");
     drawTimeNoSeconds(consumeTimeRedraw());
+    diagCrumb(0, "rotation");
+  }
 
   if (!settings.enabled || !menuIdle || !displaysOn)
   {
@@ -1056,6 +1088,11 @@ a{color:var(--acc2)}
 <section class="card"><h2>PIN pro aktualizace</h2>
 <div class="flex"><input type="password" id="newpin" placeholder="Nový PIN (prázdné = bez PINu)" style="flex:1"><button class="sec" onclick="setPin()">Uložit PIN</button></div>
 <div class="msg" id="pinmsg"></div></section>
+
+<section class="card"><h2>Diagnostika</h2>
+<div class="row"><label>Poslední restart</label><b id="rst">–</b></div>
+<div class="row"><label>Běží</label><b id="upt">–</b></div>
+<div class="row"><a href="/api/log" target="_blank" style="color:var(--acc2)">Otevřít diagnostický log</a><a href="/api/diag" target="_blank" style="color:var(--mut)">JSON</a></div></section>
 </main><script>
 let s={};const $=id=>document.getElementById(id);const b=e=>e.checked?1:0;
 const pats={Dark:'Vypnuto',Test:'Test',Constant:'Stálá barva',Rainbow:'Duha',Pulse:'Pulz',Breath:'Dýchání'};
@@ -1063,7 +1100,7 @@ function pinv(){return $('pin').value||(()=>{try{return localStorage.getItem('pi
 function opts(sel,list,val,off){sel.innerHTML='';list.forEach((n,i)=>{const o=document.createElement('option');o.value=i+off;o.textContent=(off?(i+1)+'  ':'')+(pats[n]||n);o.selected=(i+off)==val;sel.appendChild(o);});}
 function render(){$('dev').textContent=s.device||'IPSTube';
 $('fw').textContent='firmware '+s.firmware+(s.build?' · build '+s.build:'')+' · '+location.host;
-const w=s.weather||{};$('city').textContent=(s.location||{}).city||'Počasí';{const l=s.location||{};$('curcity').textContent=l.city?l.city+' ('+(+l.lat).toFixed(3)+', '+(+l.lon).toFixed(3)+')':'–';}
+const w=s.weather||{};$('city').textContent=(s.location||{}).city||'Počasí';{const d=s.diag||{};$('rst').textContent=d.reset_reason||'–';const u=d.uptime_s||0;$('upt').textContent=u>=86400?Math.floor(u/86400)+' d '+Math.floor(u%86400/3600)+' h':u>=3600?Math.floor(u/3600)+' h '+Math.floor(u%3600/60)+' min':Math.floor(u/60)+' min';}{const l=s.location||{};$('curcity').textContent=l.city?l.city+' ('+(+l.lat).toFixed(3)+', '+(+l.lon).toFixed(3)+')':'–';}
 $('temp').textContent=w.valid?w.temperature.toFixed(1)+' °C':'–';
 $('wx').textContent=w.valid?('vlhkost '+w.humidity+' % · srážky '+w.precipitation.toFixed(1)+' mm'):(w.error||'');
 const c=s.btc||{};$('btcK').textContent=c.valid?'$'+(Math.round(c.usd/100)/10).toFixed(1)+'K':'–';
@@ -1107,6 +1144,25 @@ static void sendJson(int code, JsonDocument &doc)
   server.send(code, "application/json", out);
 }
 
+// One log line per settings request (PINs are never logged).
+static void logApi()
+{
+  String line = server.uri();
+  for (int i = 0; i < server.args() && line.length() < 140; i++)
+  {
+    const String name = server.argName(i);
+    if (name == "plain")
+      continue;
+    line += ' ';
+    line += name;
+    if (name.indexOf("pin") >= 0)
+      continue;
+    line += '=';
+    line += server.arg(i).substring(0, 24);
+  }
+  diagLog("api %s", line.c_str());
+}
+
 static void handleStatus()
 {
   JsonDocument doc;
@@ -1114,6 +1170,7 @@ static void handleStatus()
   doc["firmware"] = FIRMWARE_VERSION;
   doc["rotation_api"] = 1;
   doc["build"] = ROTATION_BUILD;
+  diagStatus(doc["diag"].to<JsonObject>());
   doc["ota"] = esp_ota_get_running_partition() != nullptr &&
                esp_ota_get_running_partition()->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY;
   doc["pin_set"] = settings.pin[0] != 0;
@@ -1237,6 +1294,7 @@ static bool argBool(const char *name, bool current)
 
 static void handleRotation()
 {
+  logApi();
   // Clock face checks read the file system -> must happen outside the critical section
   // (flash access with interrupts disabled crashed the clock when the style was changed).
   long wf = -1, bf = -1;
@@ -1279,6 +1337,7 @@ static void handleRotation()
 
 static void handleLocation()
 {
+  logApi();
   if (!server.hasArg("lat") || !server.hasArg("lon"))
   {
     JsonDocument err;
@@ -1310,6 +1369,7 @@ static void handleLocation()
 
 static void handleFace()
 {
+  logApi();
   const long idx = server.hasArg("index") ? server.arg("index").toInt() : 0;
   if (idx < 1 || idx > tfts.NumberOfClockFaces)
   {
@@ -1324,6 +1384,7 @@ static void handleFace()
 
 static void handleSettings()
 {
+  logApi();
   bool configChanged = false;
   if (server.hasArg("brightness"))
   {
@@ -1541,6 +1602,7 @@ static void handleFaceUploadData()
   }
   else if (up.status == UPLOAD_FILE_WRITE)
   {
+    diagWatchdogFeed();
     if (faceUploadFile && faceUploadFile.write(up.buf, up.currentSize) != up.currentSize)
       faceUploadError = "write failed (storage full?)";
   }
@@ -1569,6 +1631,7 @@ static void handleFaceUploadDone()
 // POST /api/face/commit?slot=N&name=X: all 10 digits present -> register the face and show it.
 static void handleFaceCommit()
 {
+  logApi();
   const long slot = server.arg("slot").toInt();
   if (slot != tfts.NumberOfClockFaces + 1 || slot > MAX_CLOCK_FACES)
   {
@@ -1613,6 +1676,7 @@ static void handleFaceAbort()
 // POST /api/face/delete?index=K: delete a library face (faces with BTC/weather symbols are protected).
 static void handleFaceDelete()
 {
+  logApi();
   const long k = server.arg("index").toInt();
   const uint8_t n = tfts.NumberOfClockFaces;
   if (k < 1 || k > n)
@@ -1676,6 +1740,7 @@ static void handleFaceDelete()
 #if defined(DIMMING) && defined(WEB_SETUP_PORTAL)
 static void handleNight()
 {
+  logApi();
   if (server.hasArg("enabled"))
     hax.night_enabled = argBool("enabled", hax.night_enabled);
   if (server.hasArg("mode"))
@@ -1720,6 +1785,7 @@ static bool pinOk()
 
 static void handlePin()
 {
+  logApi();
   if (!pinOk())
   {
     JsonDocument err;
@@ -1777,6 +1843,9 @@ static void handleUpdateUpload()
     otaFs = server.arg("target") == "fs";
     otaExpected = server.header("Content-Length").toInt();
     Serial.printf("OTA: start %s, ~%u bytes\n", otaFs ? "filesystem" : "firmware", (unsigned)otaExpected);
+    diagLogImportant("update: start %s, %u B", otaFs ? "clock faces" : "program", (unsigned)otaExpected);
+    if (!otaFs)
+      diagFlushNow(); // the faces upload replaces the file system, the RTC copy survives the restart anyway
     if (otaFs)
       LittleFS.end(); // nothing may read the clock faces while they are rewritten
     tfts.chip_select.setAll();
@@ -1793,6 +1862,7 @@ static void handleUpdateUpload()
   {
     if (!otaRunning || otaError.length())
       return;
+    diagWatchdogFeed(); // the whole upload runs inside one loop() pass
     if (Update.write(up.buf, up.currentSize) != up.currentSize)
       otaError = Update.errorString();
     else
@@ -1824,6 +1894,7 @@ static void handleUpdateDone()
   if (!ok)
   {
     doc["error"] = otaError.length() ? otaError : String("no file received");
+    diagLogImportant("update: ERROR %s", doc["error"].as<const char *>());
     if (otaFs)
       LittleFS.begin();
     infoRotation.redraw();
@@ -1833,12 +1904,14 @@ static void handleUpdateDone()
   doc["restarting"] = true;
   sendJson(200, doc);
   Serial.println("OTA: done, restarting");
+  diagLog("update: OK (%u B), restarting", (unsigned)otaWritten);
   delay(800);
   ESP.restart();
 }
 
 static void handleRefresh()
 {
+  logApi();
   weatherRefreshRequested = true;
   btcRefreshRequested = true;
   handleStatus();
@@ -1864,6 +1937,25 @@ void InfoRotation::startServerIfPossible()
   server.on("/api/night", HTTP_POST, handleNight);
 #endif
   server.on("/api/pin", HTTP_POST, handlePin);
+  server.on("/api/log", HTTP_GET, []()
+            {
+              String head = "IPSTube " + String(UniqueDeviceName) + ", build " + String(ROTATION_BUILD) + ", up " +
+                            String(millis() / 1000UL) + " s, last reset: " + diagResetReason() + "\n----\n";
+              server.send(200, "text/plain; charset=utf-8", head + diagLogText()); });
+  server.on("/api/diag", HTTP_GET, []()
+            {
+              JsonDocument doc;
+              diagStatus(doc.to<JsonObject>());
+              doc["device"] = UniqueDeviceName;
+              doc["build"] = ROTATION_BUILD;
+              sendJson(200, doc); });
+  server.on("/api/log/clear", HTTP_POST, []()
+            {
+              diagClear();
+              diagFlushNow();
+              JsonDocument doc;
+              doc["ok"] = true;
+              sendJson(200, doc); });
   server.on("/api/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
   {
     static const char *headerKeys[] = {"Content-Length"};

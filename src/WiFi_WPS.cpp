@@ -5,6 +5,7 @@
 #include "TFTs.h"
 #include "WiFi_WPS.h"
 #include "SetupPortal.h"
+#include "DiagLog.h"
 
 extern StoredConfig stored_config;
 extern char UniqueDeviceName[32];
@@ -64,6 +65,7 @@ void WiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
     WifiState = connected;
     WifiReconnectIntervalMs = WIFI_RETRY_CONNECTION_SEC * 1000UL;
     WifiReconnectInProgress = false;
+    diagWifiConnected(WiFi.localIP().toString().c_str(), WiFi.RSSI());
     break;
   case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
     WifiState = disconnected;
@@ -71,6 +73,7 @@ void WiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
     {
       Serial.print("WiFi lost connection. Reason: ");
       Serial.println(info.wifi_sta_disconnected.reason);
+      diagWifiDisconnected(info.wifi_sta_disconnected.reason);
     }
     WifiReconnect();
     break;

@@ -21,6 +21,7 @@
 #include "WiFi_WPS.h"
 #include "SetupPortal.h"
 #include "InfoRotation.h"
+#include "DiagLog.h"
 
 #ifdef GEOLOCATION_ENABLED
 #include "IPGeolocation_AO.h"
@@ -198,6 +199,7 @@ void checkDimmingNeeded(void);
 void setup()
 {
   Serial.begin(115200);
+  diagBegin(); // reset reason + diagnostic log kept in RTC memory (readable at /api/log)
   delay(500); // Wait for serial monitor to catch up
 
   Serial.println("\nSystem starting...\n");
@@ -383,8 +385,10 @@ void setup()
   uclock.loop();
   updateClockDisplay(TFTs::force); // Draw all the clock digits
 #ifdef INFO_ROTATION
+  diagFsReady(); // restore the saved log after a power cut, write the START line
   infoRotation.begin(); // TIME -> WEATHER -> BTC rotation + HTTP API for the companion app
 #endif
+  diagWatchdogStart(); // restart automatically when loop() gets stuck (instead of black displays)
   Serial.println("Starting main loop...");
 }
 
@@ -396,12 +400,14 @@ void loop()
   uint32_t millis_at_top = millis();
 
   // Do all the maintenance work.
+  diagCrumb(0, "wifi reconnect");
   WifiReconnect(); // If not connected to WiFi, attempt to reconnect
 #ifdef WEB_SETUP_PORTAL
   hax.loop(); // delayed save of changed runtime settings
 #endif
 
 #if defined(MQTT_PLAIN_ENABLED) || defined(MQTT_HOME_ASSISTANT)
+  diagCrumb(0, "mqtt");
   MQTTLoopFrequently();
 
   bool MQTTCommandReceived =
@@ -631,6 +637,7 @@ void loop()
 #endif
 
 #ifndef NO_BUTTONS
+  diagCrumb(0, "buttons/menu");
   buttons.loop();
 #endif
 
@@ -685,15 +692,20 @@ void loop()
   }
 #endif // CAPACITIVE_TOUCH_BUTTONS
 
+  diagCrumb(0, "leds/clock");
   backlights.loop();
   uclock.loop();
 
 #ifdef DIMMING
+  diagCrumb(0, "dimming");
   checkDimmingNeeded(); // Night or day time brightness change
 #endif
 
 #ifdef INFO_ROTATION
+  diagCrumb(0, "rotation/web");
   infoRotation.loop(menu.getState() == Menu::idle, tfts.isEnabled());
+  diagCrumb(0, "after rotation");
+  diagLoop();
   {
     const int8_t face = infoRotation.takeFaceRequest(); // clock face chosen in the companion app
     if (face > 0)
@@ -959,6 +971,9 @@ void loop()
 #ifdef INFO_ROTATION
           infoRotation.stopServer(); // the setup portal needs port 80
 #endif
+          diagLogImportant("web setup portal started from the menu");
+          diagFlushNow();
+          diagWatchdogPause(); // the portal waits for the user
           runSetupPortal(false); // restarts the clock when finished
         }
         setupMenu();
@@ -1164,7 +1179,9 @@ bool GetGeoLocationTimeZoneOffset()
         Serial.print("s, new: ");
         Serial.print(newOffsetSeconds);
         Serial.println("s). Retrying in 30s to verify...");
+        diagWatchdogFeed();
         delay(30000);
+        diagWatchdogFeed();
 
         if (location.updateStatus(&ipg))
         {
