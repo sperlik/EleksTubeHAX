@@ -1120,7 +1120,13 @@ try{const r=await (await fetch('https://geocoding-api.open-meteo.com/v1/search?c
 (r.results||[]).forEach(c=>{const d=document.createElement('div');d.textContent=[c.name,c.admin1,c.country].filter(x=>x).join(', ');
 d.onclick=()=>{post('/api/location',{lat:c.latitude,lon:c.longitude,name:c.name});$('res').innerHTML='';$('q').value='';};$('res').appendChild(d);});
 if(!(r.results||[]).length)$('res').textContent='Nic nenalezeno.';}catch(e){$('res').textContent='Vyhledávání vyžaduje internet v prohlížeči.';}}
-function upload(){const f=$('file').files[0];if(!f){$('upmsg').textContent='Vyberte soubor .bin';return;}
+function binKind(b,size){if(b[0]==0xE9)return'app';if(String.fromCharCode(...b.slice(8,16))=='littlefs')return'fs';if(b[0]==0xFF&&size>4e6)return'full';return'?';}
+async function upload(){const f=$('file').files[0];if(!f){$('upmsg').textContent='Vyberte soubor .bin';return;}
+const k=binKind(new Uint8Array(await f.slice(0,16).arrayBuffer()),f.size);$('upmsg').className='msg err';
+if(k=='full'){$('upmsg').textContent='Tento soubor ('+f.name+') je celý obraz paměti pro nahrání kabelem. Přes Wi-Fi nahrajte ipstube-app.bin (program) nebo ipstube-fs.bin (ciferníky).';return;}
+if(k=='?'){$('upmsg').textContent='Soubor '+f.name+' není program ani ciferníky hodin.';return;}
+if(k!=$('target').value){$('target').value=k;}
+$('upmsg').className='msg';$('upmsg').textContent='Nahrávám '+(k=='app'?'program':'ciferníky')+'…';
 const p=pinv();try{if(p)localStorage.setItem('pin',p)}catch(e){}
 const fd=new FormData();fd.append('file',f);const x=new XMLHttpRequest();
 x.open('POST','/api/update?target='+$('target').value+'&pin='+encodeURIComponent(p));
@@ -1863,6 +1869,26 @@ static void handleUpdateUpload()
     if (!otaRunning || otaError.length())
       return;
     diagWatchdogFeed(); // the whole upload runs inside one loop() pass
+    if (otaWritten == 0 && up.currentSize >= 16)
+    {
+      // check the file type before anything is written (clear message instead of "Wrong Magic Byte");
+      // the messages are shown to the user by the web page and the app
+      const bool isApp = up.buf[0] == 0xE9;
+      const bool isFs = memcmp(up.buf + 8, "littlefs", 8) == 0;
+      const char *wrong = nullptr;
+      if (!otaFs && !isApp)
+        wrong = up.buf[0] == 0xFF ? "toto je celý obraz paměti pro nahrání kabelem (FW_*.bin) – přes Wi-Fi nahrajte ipstube-app.bin"
+                                  : "tento soubor není program hodin – nahrajte ipstube-app.bin";
+      else if (otaFs && !isFs)
+        wrong = isApp ? "tohle je program, ne ciferníky – nahrajte ipstube-fs.bin"
+                      : "tento soubor nejsou ciferníky hodin – nahrajte ipstube-fs.bin";
+      if (wrong)
+      {
+        otaError = wrong;
+        Update.abort();
+        return;
+      }
+    }
     if (Update.write(up.buf, up.currentSize) != up.currentSize)
       otaError = Update.errorString();
     else
