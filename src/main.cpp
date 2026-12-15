@@ -251,6 +251,7 @@ void setup()
   ESP_ERROR_CHECK(ret);
   Serial.println("Done.");
 
+  diagBootStage("setup: config");
   stored_config.begin();
   stored_config.load();
 
@@ -261,13 +262,16 @@ void setup()
 #endif
   backlights.setDimmedIntensity(hax.night_backlight_level);
 #endif
+  diagBootStage("setup: leds");
   backlights.begin(&stored_config.config.backlights);
 #ifndef NO_BUTTONS
+  diagBootStage("setup: buttons/menu");
   buttons.begin();
 #endif
   menu.begin();
 
   // Setup the displays (TFTs) initaly and show bootup message(s).
+  diagBootStage("setup: displays + file system");
   tfts.begin(); // ...and count number of clock faces available...
   tfts.fillScreen(TFT_BLACK);
 
@@ -295,6 +299,7 @@ void setup()
   tfts.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
   tfts.println("WiFi start...");
   Serial.println("WiFi start...");
+  diagBootStage("setup: wifi");
   WifiBegin();
   tfts.setTextColor(TFT_WHITE, TFT_BLACK);
 
@@ -310,6 +315,7 @@ void setup()
   tfts.setTextColor(TFT_MAGENTA, TFT_BLACK);
   tfts.print("Clock start...");
   Serial.println("\nClock start-up...");
+  diagBootStage("setup: clock / RTC chip");
   uclock.begin(&stored_config.config.uclock);
   tfts.println("Done!");
   Serial.println("\nClock start-up done!");
@@ -318,6 +324,7 @@ void setup()
 #if defined(MQTT_PLAIN_ENABLED) || defined(MQTT_HOME_ASSISTANT)
   // Setup MQTT.
   tfts.setTextColor(TFT_YELLOW, TFT_BLACK);
+  diagBootStage("setup: mqtt + rest");
   tfts.print("MQTT start...");
   Serial.println("\nMQTT start...");
   MQTTStart(false);
@@ -385,6 +392,7 @@ void setup()
   uclock.loop();
   updateClockDisplay(TFTs::force); // Draw all the clock digits
 #ifdef INFO_ROTATION
+  diagBootStage("setup: rotation + web");
   diagFsReady(); // restore the saved log after a power cut, write the START line
   infoRotation.begin(); // TIME -> WEATHER -> BTC rotation + HTTP API for the companion app
 #endif

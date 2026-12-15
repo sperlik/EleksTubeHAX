@@ -107,8 +107,25 @@ static portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool weatherRefreshRequested = true;
 static volatile bool btcRefreshRequested = true;
 static volatile int8_t faceRequested = 0;
-static String lastWeatherError;
-static String lastBtcError;
+// Last fetch errors. Written by the fetch task (core 0), read by the web server (core 1):
+// fixed buffers copied under dataMux - an Arduino String here was a data race that could corrupt the heap.
+static char lastWeatherError[48] = "";
+static char lastBtcError[48] = "";
+
+static void setFetchError(char *dst, const char *msg)
+{
+  portENTER_CRITICAL(&dataMux);
+  strlcpy(dst, msg, sizeof(lastWeatherError));
+  portEXIT_CRITICAL(&dataMux);
+}
+
+// copy for the reader (web server / log)
+static void getFetchError(const char *src, char *out, size_t size)
+{
+  portENTER_CRITICAL(&dataMux);
+  strlcpy(out, src, size);
+  portEXIT_CRITICAL(&dataMux);
+}
 
 static WebServer server(80);
 
@@ -226,20 +243,20 @@ static void fetchWeather()
   String body, error;
   if (!httpsGet(url, body, error))
   {
-    lastWeatherError = error;
+    setFetchError(lastWeatherError, error.c_str());
     Serial.printf("Rotation: weather fetch failed (%s)\n", error.c_str());
     return;
   }
   JsonDocument doc;
   if (deserializeJson(doc, body))
   {
-    lastWeatherError = "bad JSON";
+    setFetchError(lastWeatherError, "bad JSON");
     return;
   }
   JsonObject cur = doc["current"];
   if (cur.isNull() || cur["temperature_2m"].isNull())
   {
-    lastWeatherError = "no current data";
+    setFetchError(lastWeatherError, "no current data");
     return;
   }
   // read the JSON first, keep the critical section short (no library calls with interrupts disabled)
@@ -258,7 +275,7 @@ static void fetchWeather()
   weather.fetchedMs = millis();
   weather.version++;
   portEXIT_CRITICAL(&dataMux);
-  lastWeatherError = "";
+  setFetchError(lastWeatherError, "");
   Serial.printf("Rotation: weather %.1f C, %d %%, %.1f mm, code %d\n",
                 weather.temperature, weather.humidity, weather.precipitation, weather.code);
 }
@@ -268,26 +285,26 @@ static void fetchBtc()
   String body, error;
   if (!httpsGet("https://api.coinbase.com/v2/prices/BTC-USD/spot", body, error))
   {
-    lastBtcError = error;
+    setFetchError(lastBtcError, error.c_str());
     Serial.printf("Rotation: BTC fetch failed (%s)\n", error.c_str());
     return;
   }
   JsonDocument doc;
   if (deserializeJson(doc, body))
   {
-    lastBtcError = "bad JSON";
+    setFetchError(lastBtcError, "bad JSON");
     return;
   }
   const char *amount = doc["data"]["amount"];
   if (amount == nullptr)
   {
-    lastBtcError = "no amount";
+    setFetchError(lastBtcError, "no amount");
     return;
   }
   const double usd = atof(amount);
   if (usd <= 0)
   {
-    lastBtcError = "invalid amount";
+    setFetchError(lastBtcError, "invalid amount");
     return;
   }
   portENTER_CRITICAL(&dataMux);
@@ -296,7 +313,7 @@ static void fetchBtc()
   btc.fetchedMs = millis();
   btc.version++;
   portEXIT_CRITICAL(&dataMux);
-  lastBtcError = "";
+  setFetchError(lastBtcError, "");
   Serial.printf("Rotation: BTC %.0f USD\n", usd);
 }
 
@@ -321,13 +338,15 @@ static void fetchTask(void *)
           diagCrumb(1, "weather download");
           fetchWeather();
           diagCrumb(1, "waiting");
-          if (lastWeatherError != loggedWeatherError)
+          char err[48];
+          getFetchError(lastWeatherError, err, sizeof(err));
+          if (loggedWeatherError != err)
           {
-            if (lastWeatherError.length())
-              diagLogImportant("weather: ERROR %s", lastWeatherError.c_str());
+            if (err[0])
+              diagLogImportant("weather: ERROR %s", err);
             else
               diagLog("weather: OK (%.1f C)", weather.temperature);
-            loggedWeatherError = lastWeatherError;
+            loggedWeatherError = err;
           }
         }
       }
@@ -342,13 +361,15 @@ static void fetchTask(void *)
           diagCrumb(1, "BTC download");
           fetchBtc();
           diagCrumb(1, "waiting");
-          if (lastBtcError != loggedBtcError)
+          char err[48];
+          getFetchError(lastBtcError, err, sizeof(err));
+          if (loggedBtcError != err)
           {
-            if (lastBtcError.length())
-              diagLogImportant("BTC: ERROR %s", lastBtcError.c_str());
+            if (err[0])
+              diagLogImportant("BTC: ERROR %s", err);
             else
               diagLog("BTC: OK (%.0f USD)", btc.usd);
-            loggedBtcError = lastBtcError;
+            loggedBtcError = err;
           }
         }
       }
@@ -1276,8 +1297,10 @@ static void handleStatus()
     wj["code"] = w.code;
     wj["age_s"] = (millis() - w.fetchedMs) / 1000;
   }
-  if (lastWeatherError.length())
-    wj["error"] = lastWeatherError;
+  char err[48];
+  getFetchError(lastWeatherError, err, sizeof(err));
+  if (err[0])
+    wj["error"] = err;
   JsonObject bj = doc["btc"].to<JsonObject>();
   bj["valid"] = b.valid;
   if (b.valid)
@@ -1285,8 +1308,9 @@ static void handleStatus()
     bj["usd"] = b.usd;
     bj["age_s"] = (millis() - b.fetchedMs) / 1000;
   }
-  if (lastBtcError.length())
-    bj["error"] = lastBtcError;
+  getFetchError(lastBtcError, err, sizeof(err));
+  if (err[0])
+    bj["error"] = err;
   sendJson(200, doc);
 }
 

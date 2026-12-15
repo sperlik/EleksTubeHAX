@@ -31,7 +31,12 @@ void diagClear();
 void diagStatus(JsonObject o); // reset reason, uptime, memory, Wi-Fi ...
 const char *diagResetReason();
 
-// Main loop watchdog: restarts the clock when loop() is stuck longer than the timeout.
+// Start-up step (string literal). After an abnormal reset (crash, watchdog) every step is also stored
+// in NVS, so even when that start hangs and the power is cut, the next start logs where it stopped.
+void diagBootStage(const char *stage);
+
+// Watchdog: diagBegin() already watches setup(); diagWatchdogStart() at the end of setup()
+// switches to watching loop(). Restarts the clock when it is stuck longer than the timeout.
 void diagWatchdogStart();
 void diagWatchdogPause();  // before code that legitimately blocks for long (setup portal)
 void diagWatchdogFeed();   // inside long but healthy operations (uploads)

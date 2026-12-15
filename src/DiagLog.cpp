@@ -19,7 +19,7 @@ static const char *DIAG_FILE = "/diag.log";
 static const uint32_t FLUSH_EVERY_MS = 5UL * 60UL * 1000UL;  // regular save to flash
 static const uint32_t FLUSH_SOON_MS = 5000UL;                // after an important event
 static const uint32_t HEALTH_EVERY_MS = 30UL * 60UL * 1000UL;
-static const uint32_t WDT_TIMEOUT_S = 90;
+static const uint32_t WDT_TIMEOUT_S = 120; // also covers the Wi-Fi connect wait in setup()
 
 struct DiagRtc
 {
@@ -44,7 +44,8 @@ static uint32_t bootCount = 0;
 static uint32_t wifiDisconnects = 0;
 static uint8_t lastDisconnectReason = 0;
 static uint16_t disconnectsSinceConnect = 0;
-static bool wdtRunning = false;
+static uint8_t wdtMode = 0; // 0 off, 1 watching setup() (manual feed), 2 watching loop() (fed by the core)
+static bool abnormalBoot = false; // started after a crash / watchdog reset
 static uint32_t prevUptimeS = 0; // uptime before the reset (only after a software/crash reset)
 static String prevCrumbText;
 
@@ -212,6 +213,40 @@ void diagBegin()
   rtc.build = ROTATION_BUILD;
   rtc.crumb[0] = rtc.crumb[1] = nullptr;
   rtc.crumbMs[0] = rtc.crumbMs[1] = 0;
+
+  abnormalBoot = resetReason == ESP_RST_PANIC || resetReason == ESP_RST_INT_WDT || resetReason == ESP_RST_TASK_WDT ||
+                 resetReason == ESP_RST_WDT || resetReason == ESP_RST_BROWNOUT;
+  if (abnormalBoot)
+  {
+    // remember this start in NVS: if it hangs and the power is cut, the next start still knows about it
+    Preferences p;
+    if (p.begin("hax_diag", false))
+    {
+      p.putString("abn_reason", resetReasonCode());
+      p.putString("abn_prev", prevCrumbText);
+      p.putString("abn_stage", "setup: start");
+      p.end();
+    }
+  }
+
+  // watch setup() too: a start that hangs restarts by itself instead of staying black
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);
+  if (esp_task_wdt_add(NULL) == ESP_OK)
+    wdtMode = 1;
+}
+
+void diagBootStage(const char *stage)
+{
+  diagCrumb(0, stage);
+  diagWatchdogFeed();
+  if (!abnormalBoot)
+    return;
+  Preferences p;
+  if (p.begin("hax_diag", false))
+  {
+    p.putString("abn_stage", stage);
+    p.end();
+  }
 }
 
 void diagFsReady()
@@ -272,6 +307,27 @@ void diagFsReady()
     }
   }
 
+  {
+    // an abnormal start that did not finish (power was cut while it hung)?
+    Preferences p;
+    if (p.begin("hax_diag", false))
+    {
+      if (p.isKey("abn_stage"))
+      {
+        const String st = p.getString("abn_stage", "");
+        if (!rtcWasValid && st != "running")
+          diagLogImportant("EARLIER START after '%s' did not finish - stuck at: %s (before that: %s)",
+                           p.getString("abn_reason", "?").c_str(), st.c_str(), p.getString("abn_prev", "-").c_str());
+        if (!abnormalBoot)
+        {
+          p.remove("abn_stage");
+          p.remove("abn_reason");
+          p.remove("abn_prev");
+        }
+      }
+      p.end();
+    }
+  }
   diagLogImportant("START build %d, boot #%lu, reset reason: %s, free heap %u B", (int)ROTATION_BUILD,
                    (unsigned long)bootCount, resetReasonCode(), (unsigned)ESP.getFreeHeap());
   if (rtcWasValid)
@@ -378,7 +434,7 @@ void diagStatus(JsonObject o)
   o["rssi"] = WiFi.isConnected() ? WiFi.RSSI() : 0;
   o["wifi_disconnects"] = wifiDisconnects;
   o["last_disconnect_reason"] = lastDisconnectReason;
-  o["watchdog_s"] = wdtRunning ? WDT_TIMEOUT_S : 0;
+  o["watchdog_s"] = wdtMode ? WDT_TIMEOUT_S : 0;
   o["activity"] = rtc.crumb[0] ? rtc.crumb[0] : "-";
   o["fetch_activity"] = rtc.crumb[1] ? rtc.crumb[1] : "-";
   o["log_bytes"] = rtc.len;
@@ -386,21 +442,26 @@ void diagStatus(JsonObject o)
 
 void diagWatchdogStart()
 {
-  // Re-configure the task watchdog: long timeout, and a panic (= restart) instead of only a message.
+  // setup() finished: watch loop() instead (the core feeds it before every loop() call)
+  if (wdtMode == 1)
+    esp_task_wdt_delete(NULL);
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
-  enableLoopWDT(); // loopTask is fed automatically before every loop() call
-  wdtRunning = true;
+  enableLoopWDT();
+  wdtMode = 2;
+  diagBootStage("running");
 }
 
 void diagWatchdogPause()
 {
-  if (wdtRunning)
+  if (wdtMode == 1)
+    esp_task_wdt_delete(NULL);
+  else if (wdtMode == 2)
     disableLoopWDT();
-  wdtRunning = false;
+  wdtMode = 0;
 }
 
 void diagWatchdogFeed()
 {
-  if (wdtRunning)
+  if (wdtMode)
     esp_task_wdt_reset();
 }

@@ -131,6 +131,7 @@ void WifiBegin()
   {
     // First start (or WiFi erased): open the setup portal. Restarts the clock when configured.
     Serial.println("No WiFi credentials stored.");
+    diagWatchdogPause(); // the portal waits for the user
     runSetupPortal(true);
     // Only returns when the portal timed out without any result -> continue offline.
     WiFi.softAPdisconnect(true);
@@ -151,6 +152,7 @@ void WifiBegin()
   while ((WiFi.status() != WL_CONNECTED))
   {
     delay(500);
+    diagWatchdogFeed();
     tfts.print(".");
     Serial.print(".");
     if ((millis() - StartTime) > (WIFI_CONNECT_TIMEOUT_SEC * 1000))
