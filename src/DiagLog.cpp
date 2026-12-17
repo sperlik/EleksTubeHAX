@@ -5,6 +5,9 @@
 #include <WiFi.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <esp_core_dump.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <sdkconfig.h>
 // The RTC watchdog API of this core is complete only for the classic ESP32 (IPSTube); the ESP32-S3 header
 // is incomplete and the ESP32-C3 has no implementation -> the other chips use a normal restart instead.
@@ -22,7 +25,7 @@
 #define ROTATION_BUILD 0
 #endif
 
-static const uint32_t DIAG_MAGIC = 0xD1A6C0DEUL;
+static const uint32_t DIAG_MAGIC = 0xD1A6C0E1UL; // change whenever DiagRtc changes (old content is dropped)
 static const uint16_t DIAG_BUF = 3584;           // RTC slow memory holds the newest lines
 static const char *DIAG_FILE = "/diag.log";
 static const uint32_t FLUSH_EVERY_MS = 5UL * 60UL * 1000UL;  // regular save to flash
@@ -72,6 +75,45 @@ static uint32_t prevUptimeS = 0; // uptime before the reset (only after a softwa
 static String prevCrumbText;
 static uint32_t prevLastClock = 0;
 static String guardText; // set when the previous reset came from the loop guard
+static TaskHandle_t fetchTaskHandle = nullptr;
+
+void diagSetFetchTask(void *taskHandle) { fetchTaskHandle = (TaskHandle_t)taskHandle; }
+
+bool diagCoreDumpInfo(size_t &addr, size_t &size)
+{
+  addr = size = 0;
+  return esp_core_dump_image_get(&addr, &size) == ESP_OK && size > 0;
+}
+
+// After a crash: the panic handler stored a core dump in flash - log where it happened.
+static void logCoreDumpSummary()
+{
+  size_t addr, size;
+  if (!diagCoreDumpInfo(addr, size))
+  {
+    diagLog("crash dump: none in flash");
+    return;
+  }
+  esp_core_dump_summary_t *sum = (esp_core_dump_summary_t *)calloc(1, sizeof(esp_core_dump_summary_t));
+  if (!sum)
+    return;
+  if (esp_core_dump_get_summary(sum) == ESP_OK)
+  {
+    diagLogImportant("CRASH in task '%s' at PC 0x%08lx, cause %lu, address 0x%08lx (dump %u B, /api/coredump)",
+                     sum->exc_task, (unsigned long)sum->exc_pc, (unsigned long)sum->ex_info.exc_cause,
+                     (unsigned long)sum->ex_info.exc_vaddr, (unsigned)size);
+    char bt[160];
+    size_t used = 0;
+    const uint32_t depth = sum->exc_bt_info.depth < 16 ? sum->exc_bt_info.depth : 16;
+    for (uint32_t i = 0; i < depth && used + 12 < sizeof(bt); i++)
+      used += snprintf(bt + used, sizeof(bt) - used, " %08lx", (unsigned long)sum->exc_bt_info.bt[i]);
+    bt[used] = 0;
+    diagLogImportant("backtrace%s:%s", sum->exc_bt_info.corrupted ? " (corrupted)" : "", bt);
+  }
+  else
+    diagLogImportant("crash dump in flash (%u B), summary not readable - download /api/coredump", (unsigned)size);
+  free(sum);
+}
 static uint32_t setupStartMs = 0, stageStartMs = 0, slowestStageMs = 0;
 static const char *slowestStage = nullptr, *currentStage = nullptr;
 
@@ -207,6 +249,8 @@ static void appendRaw(const char *text, size_t n)
     n = DIAG_BUF - 1;
   }
   portENTER_CRITICAL(&diagMux);
+  if (rtc.len > DIAG_BUF)
+    rtc.len = 0; // damaged
   if (rtc.len + n > DIAG_BUF)
   {
     // drop whole lines from the start until there is room (+ some slack)
@@ -217,7 +261,8 @@ static void appendRaw(const char *text, size_t n)
     memmove(rtc.buf, rtc.buf + cut, rtc.len - cut);
     rtc.len -= cut;
   }
-  memcpy(rtc.buf + rtc.len, text, n);
+  for (size_t i = 0; i < n; i++)
+    rtc.buf[rtc.len + i] = text[i] ? text[i] : ' '; // never store NUL: the text is read as a C string
   rtc.len += n;
   rtc.lastMs = millis();
   portEXIT_CRITICAL(&diagMux);
@@ -454,6 +499,8 @@ void diagFsReady()
                    (unsigned long)bootCount, resetReasonCode(), (unsigned)ESP.getFreeHeap());
   if (guardText.length())
     diagLogImportant("%s", guardText.c_str());
+  if (resetReason == ESP_RST_PANIC || resetReason == ESP_RST_TASK_WDT || resetReason == ESP_RST_INT_WDT)
+    logCoreDumpSummary();
   if (rtcWasValid)
   {
     char since[24] = "?";
@@ -508,9 +555,11 @@ void diagLoop()
   if (now - lastHealthMs >= HEALTH_EVERY_MS)
   {
     lastHealthMs = now;
-    diagLog("health: up %lu min, heap %u B (min %u, block %u), Wi-Fi %s %d dBm", (unsigned long)(now / 60000UL),
-            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
-            WiFi.isConnected() ? "OK" : "DOWN", WiFi.isConnected() ? (int)WiFi.RSSI() : 0);
+    diagLog("health: up %lu min, heap %u B (min %u, block %u), Wi-Fi %s %d dBm, stack reserve loop %u fetch %u B",
+            (unsigned long)(now / 60000UL), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+            (unsigned)ESP.getMaxAllocHeap(), WiFi.isConnected() ? "OK" : "DOWN",
+            WiFi.isConnected() ? (int)WiFi.RSSI() : 0, (unsigned)uxTaskGetStackHighWaterMark(NULL),
+            fetchTaskHandle ? (unsigned)uxTaskGetStackHighWaterMark(fetchTaskHandle) : 0u);
   }
   if (!dirty)
     return;
@@ -547,6 +596,9 @@ String diagLogText()
   const size_t n = rtc.len;
   memcpy(copy, rtc.buf, n);
   portEXIT_CRITICAL(&diagMux);
+  for (size_t i = 0; i < n; i++)
+    if (!copy[i])
+      copy[i] = '?';
   copy[n] = 0;
   s = copy;
   free(copy);
@@ -582,6 +634,11 @@ void diagStatus(JsonObject o)
   o["activity"] = rtc.crumb[0] ? rtc.crumb[0] : "-";
   o["fetch_activity"] = rtc.crumb[1] ? rtc.crumb[1] : "-";
   o["log_bytes"] = rtc.len;
+  size_t cdAddr, cdSize;
+  o["coredump_bytes"] = diagCoreDumpInfo(cdAddr, cdSize) ? cdSize : 0;
+  o["stack_free_loop"] = uxTaskGetStackHighWaterMark(NULL);
+  if (fetchTaskHandle)
+    o["stack_free_fetch"] = uxTaskGetStackHighWaterMark(fetchTaskHandle);
 }
 
 void diagWatchdogStart()

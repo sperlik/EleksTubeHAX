@@ -55,6 +55,8 @@ jobs:
           # separate images for updates over Wi-Fi (app slot / clock faces)
           cp .pio/build/IPSTube/IPSTube_v*.bin _out/ipstube-app.bin
           cp .pio/build/IPSTube/littlefs.bin _out/ipstube-fs.bin
+          # program with debug symbols: turns crash addresses (/api/log, /api/coredump) into source lines
+          cp .pio/build/IPSTube/*.elf _out/ipstube-app.elf
           ls -la _out .pio/build/IPSTube/*.bin
 
       - name: Publish pre-release.
@@ -68,5 +70,8 @@ jobs:
             - FW_IPSTube_*.bin: combined image, flash over USB from offset 0x0 (erases settings).
             - ipstube-app.bin: program only, update over Wi-Fi (app or http://<clock>/).
             - ipstube-fs.bin: clock faces only, update over Wi-Fi.
+            - ipstube-app.elf: debug symbols for crash analysis (not for flashing).
             Commit ${{ github.sha }}.
-          files: _out/*.bin
+          files: |
+            _out/*.bin
+            _out/*.elf

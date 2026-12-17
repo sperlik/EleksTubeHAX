@@ -25,6 +25,7 @@
 #include "StoredConfig.h"
 #include "SetupPortal.h"
 #include "DiagLog.h"
+#include <esp_spi_flash.h>
 
 extern TFTs tfts;
 extern StoredConfig stored_config;
@@ -47,7 +48,7 @@ InfoRotation infoRotation;
 #define ROT_MIN_SECONDS 3
 #define ROT_MAX_SECONDS 600
 #define WEATHER_REFRESH_MS (10UL * 60UL * 1000UL) // 10 minutes
-#define BTC_REFRESH_MS (60UL * 1000UL)            // 1 minute
+#define BTC_REFRESH_MS (2UL * 60UL * 1000UL)      // 2 minutes (each HTTPS download is a TLS handshake)
 #define RETRY_MS (30UL * 1000UL)                  // after a failed request
 #define DATA_MAX_AGE_MS (60UL * 60UL * 1000UL)    // older data is not shown
 
@@ -206,11 +207,18 @@ static void saveSettings()
 
 static bool httpsGet(const String &url, String &body, String &error)
 {
+  // a TLS handshake needs ~40 kB of contiguous heap; do not even try when it is not there
+  if (ESP.getMaxAllocHeap() < 40000)
+  {
+    error = "low memory (" + String(ESP.getMaxAllocHeap()) + " B block)";
+    return false;
+  }
   WiFiClientSecure client;
   client.setInsecure(); // public, read-only data; no certificate bundle on the clock
   HTTPClient http;
   http.setConnectTimeout(8000);
   http.setTimeout(10000);
+  http.setReuse(false);
   if (!http.begin(client, url))
   {
     error = "begin failed";
@@ -224,8 +232,17 @@ static bool httpsGet(const String &url, String &body, String &error)
     http.end();
     return false;
   }
+  const int size = http.getSize(); // -1 = unknown (chunked)
+  if (size > 16384)
+  {
+    error = "response too big (" + String(size) + " B)";
+    http.end();
+    client.stop();
+    return false;
+  }
   body = http.getString();
   http.end();
+  client.stop();
   return true;
 }
 
@@ -946,6 +963,20 @@ bool InfoRotation::consumeTimeRedraw()
 
 void InfoRotation::loop(bool menuIdle, bool displaysOn)
 {
+  // every minute: are all display CS pins still plain GPIO outputs? (a blank D5 after a crash)
+  static uint32_t lastPinCheckMs = 0;
+  if (millis() - lastPinCheckMs >= 60000UL)
+  {
+    lastPinCheckMs = millis();
+    char report[120];
+    if (!tfts.chip_select.checkPins(report, sizeof(report)))
+    {
+      diagLogImportant("display CS pins wrong: %s -> reclaiming", report);
+      tfts.chip_select.reclaimPins();
+      redraw();
+    }
+  }
+
   startServerIfPossible();
   if (serverStarted)
   {
@@ -1113,7 +1144,10 @@ a{color:var(--acc2)}
 <section class="card"><h2>Diagnostika</h2>
 <div class="row"><label>Poslední restart</label><b id="rst">–</b></div>
 <div class="row"><label>Běží</label><b id="upt">–</b></div>
-<div class="row"><a href="/api/log" target="_blank" style="color:var(--acc2)">Otevřít diagnostický log</a><a href="/api/diag" target="_blank" style="color:var(--mut)">JSON</a></div></section>
+<div class="row"><a href="/api/log" target="_blank" style="color:var(--acc2)">Otevřít diagnostický log</a><a href="/api/diag" target="_blank" style="color:var(--mut)">JSON</a></div>
+<div class="row" id="cdrow" style="display:none"><label>Záznam pádu</label><a href="/api/coredump" style="color:var(--acc2)">Stáhnout</a></div>
+<div class="flex"><button class="sec" onclick="reinitDisp()">Znovu nastavit displeje</button><button onclick="restartClock()">Restartovat hodiny</button></div>
+<div class="msg" id="diagmsg"></div></section>
 </main><script>
 let s={};const $=id=>document.getElementById(id);const b=e=>e.checked?1:0;
 const pats={Dark:'Vypnuto',Test:'Test',Constant:'Stálá barva',Rainbow:'Duha',Pulse:'Pulz',Breath:'Dýchání'};
@@ -1121,7 +1155,7 @@ function pinv(){return $('pin').value||(()=>{try{return localStorage.getItem('pi
 function opts(sel,list,val,off){sel.innerHTML='';list.forEach((n,i)=>{const o=document.createElement('option');o.value=i+off;o.textContent=(off?(i+1)+'  ':'')+(pats[n]||n);o.selected=(i+off)==val;sel.appendChild(o);});}
 function render(){$('dev').textContent=s.device||'IPSTube';
 $('fw').textContent='firmware '+s.firmware+(s.build?' · build '+s.build:'')+' · '+location.host;
-const w=s.weather||{};$('city').textContent=(s.location||{}).city||'Počasí';{const d=s.diag||{};$('rst').textContent=d.reset_reason||'–';const u=d.uptime_s||0;$('upt').textContent=u>=86400?Math.floor(u/86400)+' d '+Math.floor(u%86400/3600)+' h':u>=3600?Math.floor(u/3600)+' h '+Math.floor(u%3600/60)+' min':Math.floor(u/60)+' min';}{const l=s.location||{};$('curcity').textContent=l.city?l.city+' ('+(+l.lat).toFixed(3)+', '+(+l.lon).toFixed(3)+')':'–';}
+const w=s.weather||{};$('city').textContent=(s.location||{}).city||'Počasí';{const d=s.diag||{};$('cdrow').style.display=d.coredump_bytes>0?'':'none';$('rst').textContent=d.reset_reason||'–';const u=d.uptime_s||0;$('upt').textContent=u>=86400?Math.floor(u/86400)+' d '+Math.floor(u%86400/3600)+' h':u>=3600?Math.floor(u/3600)+' h '+Math.floor(u%3600/60)+' min':Math.floor(u/60)+' min';}{const l=s.location||{};$('curcity').textContent=l.city?l.city+' ('+(+l.lat).toFixed(3)+', '+(+l.lon).toFixed(3)+')':'–';}
 $('temp').textContent=w.valid?w.temperature.toFixed(1)+' °C':'–';
 $('wx').textContent=w.valid?('vlhkost '+w.humidity+' % · srážky '+w.precipitation.toFixed(1)+' mm'):(w.error||'');
 const c=s.btc||{};$('btcK').textContent=c.valid?'$'+(Math.round(c.usd/100)/10).toFixed(1)+'K':'–';
@@ -1135,6 +1169,9 @@ $('lrgb').value=(l.color||'#ffffff').toLowerCase();$('li').value=l.intensity;$('
 $('otainfo').textContent=s.ota?'Aktualizace přes Wi-Fi je dostupná.':'Tato verze běží bez druhého prostoru pro program – nejdřív nahrajte firmware s OTA přes USB.';
 $('upbtn').disabled=!s.ota;$('pinrow').style.display=s.pin_set?'':'none';}
 async function load(){try{s=await (await fetch('/api/status')).json();render();}catch(e){}}
+async function restartClock(){if(!confirm('Restartovat hodiny?'))return;$('diagmsg').textContent='Restartuji…';try{await fetch('/api/restart',{method:'POST'});}catch(e){}
+setTimeout(()=>{$('diagmsg').textContent='Čekám, až hodiny naběhnou…';const t=setInterval(async()=>{try{const r=await fetch('/api/status');if(r.ok){clearInterval(t);location.reload();}}catch(e){}},2000);},4000);}
+async function reinitDisp(){$('diagmsg').textContent='Nastavuji displeje…';try{const r=await fetch('/api/displays/reinit',{method:'POST'});const j=await r.json();$('diagmsg').textContent=j.pins_ok?'Hotovo – vývody displejů v pořádku.':'Hotovo – vývody byly špatně: '+j.pins;}catch(e){$('diagmsg').textContent='Chyba: '+e;}}
 async function post(u,d){const r=await fetch(u,{method:'POST',body:new URLSearchParams(d)});if(r.ok){s=await r.json();render();}}
 async function find(){const q=$('q').value.trim();if(q.length<2)return;$('res').textContent='Hledám…';
 try{const r=await (await fetch('https://geocoding-api.open-meteo.com/v1/search?count=8&language=cs&name='+encodeURIComponent(q))).json();$('res').innerHTML='';
@@ -1999,6 +2036,53 @@ void InfoRotation::startServerIfPossible()
               doc["device"] = UniqueDeviceName;
               doc["build"] = ROTATION_BUILD;
               sendJson(200, doc); });
+  server.on("/api/restart", HTTP_POST, []()
+            {
+              logApi();
+              diagLogImportant("restart requested over the web");
+              diagFlushNow();
+              JsonDocument doc;
+              doc["ok"] = true;
+              sendJson(200, doc);
+              delay(300);
+              ESP.restart(); });
+  server.on("/api/displays/reinit", HTTP_POST, []()
+            {
+              logApi();
+              char report[120];
+              const bool ok = tfts.chip_select.checkPins(report, sizeof(report));
+              diagLogImportant("displays re-initialised on request (CS pins %s%s)", ok ? "OK" : "WRONG: ", report);
+              tfts.hardReinit();
+              infoRotation.redraw();
+              JsonDocument doc;
+              doc["ok"] = true;
+              doc["pins_ok"] = ok;
+              if (!ok)
+                doc["pins"] = report;
+              sendJson(200, doc); });
+  server.on("/api/coredump", HTTP_GET, []()
+            {
+              size_t addr, size;
+              if (!diagCoreDumpInfo(addr, size))
+              {
+                server.send(404, "text/plain", "no crash dump stored");
+                return;
+              }
+              server.sendHeader("Content-Disposition", "attachment; filename=ipstube-coredump.elf");
+              server.setContentLength(size);
+              server.send(200, "application/octet-stream", "");
+              uint8_t *buf = (uint8_t *)malloc(2048);
+              if (!buf)
+                return;
+              for (size_t off = 0; off < size; off += 2048)
+              {
+                const size_t n = (size - off) < 2048 ? (size - off) : 2048;
+                if (spi_flash_read(addr + off, buf, n) != ESP_OK)
+                  break;
+                server.sendContent((const char *)buf, n);
+                diagWatchdogFeed();
+              }
+              free(buf); });
   server.on("/api/log/clear", HTTP_POST, []()
             {
               diagClear();
@@ -2061,7 +2145,10 @@ void InfoRotation::begin()
   }
   current = SCREEN_TIME;
   screenStartMs = millis();
-  xTaskCreatePinnedToCore(fetchTask, "rotFetch", 8192, nullptr, 1, nullptr, 0);
+  // 16 kB stack: TLS handshake + HTTPClient + JSON + log formatting (8 kB was suspected of overflowing)
+  TaskHandle_t fetchHandle = nullptr;
+  xTaskCreatePinnedToCore(fetchTask, "rotFetch", 16384, nullptr, 1, &fetchHandle, 0);
+  diagSetFetchTask(fetchHandle);
   Serial.printf("Rotation: %s, %u s, weather %d, btc %d, city %s\n", settings.enabled ? "on" : "off",
                 settings.seconds, settings.showWeather, settings.showBtc, settings.city);
 }

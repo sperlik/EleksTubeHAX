@@ -59,6 +59,9 @@ public:
   void disableAllCSPins();
 
   void reclaimPins();
+  // Diagnostics: are all per-digit CS pins still plain GPIO outputs? Writes a short report
+  // (e.g. "D5/GPIO2 mux=1") of the pins that are not. Always true when not checkable.
+  bool checkPins(char *report, size_t size);
 
   // Unified display controller interface
   void setDim(uint32_t duty);

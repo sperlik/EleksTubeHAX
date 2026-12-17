@@ -37,6 +37,9 @@ public:
 
   void begin();
   void reinit();
+  // Full re-initialisation of all displays (reset pulse + init commands to every display),
+  // also when they are on. Used after a crash/watchdog start and on request (diagnostics).
+  void hardReinit();
   void clear();
   void showNoWifiStatus();
   void showNoMqttStatus();

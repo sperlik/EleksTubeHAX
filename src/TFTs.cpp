@@ -1,5 +1,6 @@
 #include "MQTT_client_ips.h"
 #include "TFTs.h"
+#include <esp_system.h>
 #include "SetupPortal.h"
 #include "WiFi_WPS.h"
 
@@ -28,6 +29,22 @@ void TFTs::begin()
 #endif
   fillScreen(TFT_BLACK); // to avoid/reduce flickering patterns on the screens
 
+#ifdef CS_DIRECT_GPIO
+  {
+    // After a crash, watchdog or software restart the displays kept their power and the CS pins may
+    // have been in an odd state during the first init (a display stayed blank until the power was cut).
+    // Run the init a second time, now with all CS pins already under GPIO control.
+    const esp_reset_reason_t rr = esp_reset_reason();
+    if (rr != ESP_RST_POWERON && rr != ESP_RST_BROWNOUT)
+    {
+      init();
+      chip_select.reclaimPins();
+      chip_select.setAll();
+      fillScreen(TFT_BLACK);
+    }
+  }
+#endif
+
 #ifdef DIM_WITH_ENABLE_PIN_PWM
   delay(100);                                                             // give some time to avoid glitches on power up
   ledcAttachPin(TFT_ENABLE_PIN, TFT_PWM_CHANNEL);                         // Attach the pin to the PWM channel -> this "enables" (backlight power on) the displays
@@ -44,6 +61,20 @@ void TFTs::begin()
 
   NumberOfClockFaces = CountNumberOfClockFaces();
   loadClockFacesNames();
+}
+
+void TFTs::hardReinit()
+{
+  chip_select.reclaimPins();
+  chip_select.setAll();
+  init();
+#ifdef CS_DIRECT_GPIO
+  chip_select.reclaimPins();
+  chip_select.setAll();
+#endif
+  fillScreen(TFT_BLACK);
+  chip_select.clear();
+  InvalidateImageInBuffer(); // the caller redraws everything with force
 }
 
 void TFTs::reinit()

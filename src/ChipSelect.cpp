@@ -186,6 +186,46 @@ void ChipSelect::setAll(bool update_)
 #endif
 }
 
+#if defined(CS_DIRECT_GPIO) && CONFIG_IDF_TARGET_ESP32
+#include "soc/gpio_periph.h"
+#include "soc/gpio_reg.h"
+#include "soc/gpio_sig_map.h"
+#include "soc/io_mux_reg.h"
+#endif
+
+bool ChipSelect::checkPins(char *report, size_t size)
+{
+  if (size)
+    report[0] = 0;
+#if defined(CS_DIRECT_GPIO) && CONFIG_IDF_TARGET_ESP32
+  bool ok = true;
+  size_t used = 0;
+  for (int i = 0; i < numLCDs; ++i)
+  {
+    const int pin = lcdEnablePins[i];
+    if (pin < 0 || pin >= 32)
+      continue;
+    const uint32_t mux = (REG_READ(GPIO_PIN_MUX_REG[pin]) >> MCU_SEL_S) & MCU_SEL_V; // 2 = GPIO
+    const uint32_t outSel = REG_READ(GPIO_FUNC0_OUT_SEL_CFG_REG + pin * 4) & 0x1FF; // 256 = plain GPIO output
+    const bool oe = (REG_READ(GPIO_ENABLE_REG) >> pin) & 1;
+    if (mux != PIN_FUNC_GPIO || outSel != SIG_GPIO_OUT_IDX || !oe)
+    {
+      ok = false;
+      // digit index 0 = SECONDS_ONES ... 5 = HOURS_TENS; D1..D6 = left to right
+      const int n = snprintf(report + used, size > used ? size - used : 0, "%sD%d/GPIO%d mux=%u sig=%u oe=%d",
+                             used ? ", " : "", NUM_DIGITS - i, pin, (unsigned)mux, (unsigned)outSel, oe ? 1 : 0);
+      if (n > 0)
+        used += (size_t)n;
+      if (used >= size)
+        used = size ? size - 1 : 0;
+    }
+  }
+  return ok;
+#else
+  return true;
+#endif
+}
+
 void ChipSelect::reclaimPins()
 {
 #ifdef CS_DIRECT_GPIO
