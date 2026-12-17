@@ -5,7 +5,15 @@
 #include <WiFi.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <sdkconfig.h>
+// The RTC watchdog API of this core is complete only for the classic ESP32 (IPSTube); the ESP32-S3 header
+// is incomplete and the ESP32-C3 has no implementation -> the other chips use a normal restart instead.
+#if CONFIG_IDF_TARGET_ESP32
+#define DIAG_HAS_RTC_WDT 1
 #include <soc/rtc_wdt.h>
+#else
+#define DIAG_HAS_RTC_WDT 0
+#endif
 #include <stdarg.h>
 
 #include "Clock.h"
@@ -69,6 +77,7 @@ static const char *slowestStage = nullptr, *currentStage = nullptr;
 
 static void rwdtStart()
 {
+#if DIAG_HAS_RTC_WDT
   rtc_wdt_protect_off();
   rtc_wdt_disable();
   rtc_wdt_set_length_of_reset_signal(RTC_WDT_SYS_RESET_SIG, RTC_WDT_LENGTH_3_2us);
@@ -76,13 +85,23 @@ static void rwdtStart()
   rtc_wdt_set_time(RTC_WDT_STAGE0, RWDT_TIMEOUT_MS);
   rtc_wdt_enable();
   rtc_wdt_protect_on();
+#endif
 }
 
 static void rwdtStop()
 {
+#if DIAG_HAS_RTC_WDT
   rtc_wdt_protect_off();
   rtc_wdt_disable();
   rtc_wdt_protect_on();
+#endif
+}
+
+static inline void rwdtFeed()
+{
+#if DIAG_HAS_RTC_WDT
+  rtc_wdt_feed();
+#endif
 }
 
 static uint8_t guardModeShadow = 0; // copy of wdtMode for the guard task (0 = not watching)
@@ -94,6 +113,7 @@ static void guardReset(uint32_t stuckMs)
   rtc.guardFired = GUARD_MAGIC;
   rtc.guardStuckS = stuckMs / 1000UL;
   rtc.guardCrumb = rtc.crumb[0];
+#if DIAG_HAS_RTC_WDT
   rtc_wdt_protect_off();
   rtc_wdt_disable();
   rtc_wdt_set_length_of_reset_signal(RTC_WDT_SYS_RESET_SIG, RTC_WDT_LENGTH_3_2us);
@@ -104,6 +124,9 @@ static void guardReset(uint32_t stuckMs)
   rtc_wdt_protect_on();
   for (;;)
     ; // wait for the reset
+#else
+  esp_restart(); // other chips: normal software restart (RTC memory is kept as well)
+#endif
 }
 
 static void guardTask(void *)
@@ -474,7 +497,7 @@ void diagLoop()
 {
   const uint32_t now = millis();
   progressMs = now;
-  rtc_wdt_feed();
+  rwdtFeed();
   static uint32_t lastClockMs = 0;
   if (now - lastClockMs >= 1000 && uclock.getYear() >= 2020)
   {
@@ -592,6 +615,6 @@ void diagWatchdogFeed()
   {
     progressMs = millis();
     esp_task_wdt_reset();
-    rtc_wdt_feed();
+    rwdtFeed();
   }
 }
