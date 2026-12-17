@@ -24,6 +24,12 @@ static const uint32_t WDT_TIMEOUT_S = 120; // also covers the Wi-Fi connect wait
 // Hardware RTC watchdog as a backstop: resets the chip even when both CPU cores are frozen
 // (the task watchdog needs a working interrupt). Longer than the task watchdog, so that one normally reports first.
 static const uint32_t RWDT_TIMEOUT_MS = 180000;
+// Loop guard: a small task on the other core checks that the main loop keeps moving. It does not need
+// the task watchdog interrupt (which did not reset a clock frozen for hours on 17.12.).
+static const uint32_t GUARD_LOOP_LIMIT_MS = 60000;   // main loop
+static const uint32_t GUARD_SETUP_LIMIT_MS = 150000; // a single start-up step
+static const uint32_t GUARD_MAGIC = 0x6A0D1E55UL;
+static volatile uint32_t progressMs = 0; // last sign of life of the main loop (loop pass, step, feed)
 
 struct DiagRtc
 {
@@ -34,6 +40,9 @@ struct DiagRtc
   uint32_t crumbMs[2];       // millis() when it was set
   uint32_t lastMs;           // millis() of the last log line / crumb (uptime just before a reset)
   uint32_t lastClock;        // wall clock of the last main loop pass: day << 17 | seconds of the day (0 = unknown)
+  uint32_t guardFired;       // GUARD_MAGIC when the loop guard reset the clock
+  uint32_t guardStuckS;      // how long the main loop did not move
+  const char *guardCrumb;    // where it was stuck
   char buf[DIAG_BUF];
 };
 RTC_NOINIT_ATTR static DiagRtc rtc;
@@ -54,6 +63,7 @@ static bool abnormalBoot = false; // started after a crash / watchdog reset
 static uint32_t prevUptimeS = 0; // uptime before the reset (only after a software/crash reset)
 static String prevCrumbText;
 static uint32_t prevLastClock = 0;
+static String guardText; // set when the previous reset came from the loop guard
 static uint32_t setupStartMs = 0, stageStartMs = 0, slowestStageMs = 0;
 static const char *slowestStage = nullptr, *currentStage = nullptr;
 
@@ -73,6 +83,42 @@ static void rwdtStop()
   rtc_wdt_protect_off();
   rtc_wdt_disable();
   rtc_wdt_protect_on();
+}
+
+static uint8_t guardModeShadow = 0; // copy of wdtMode for the guard task (0 = not watching)
+
+// Hard reset by the RTC hardware watchdog with a very short timeout: no software shutdown path,
+// so it also works when the stuck main loop holds a lock (Wi-Fi, heap, file system...).
+static void guardReset(uint32_t stuckMs)
+{
+  rtc.guardFired = GUARD_MAGIC;
+  rtc.guardStuckS = stuckMs / 1000UL;
+  rtc.guardCrumb = rtc.crumb[0];
+  rtc_wdt_protect_off();
+  rtc_wdt_disable();
+  rtc_wdt_set_length_of_reset_signal(RTC_WDT_SYS_RESET_SIG, RTC_WDT_LENGTH_3_2us);
+  rtc_wdt_set_stage(RTC_WDT_STAGE0, RTC_WDT_STAGE_ACTION_RESET_SYSTEM); // keeps RTC memory (the log)
+  rtc_wdt_set_time(RTC_WDT_STAGE0, 20);
+  rtc_wdt_enable();
+  rtc_wdt_feed();
+  rtc_wdt_protect_on();
+  for (;;)
+    ; // wait for the reset
+}
+
+static void guardTask(void *)
+{
+  for (;;)
+  {
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    const uint8_t mode = guardModeShadow;
+    if (mode == 0)
+      continue;
+    const uint32_t last = progressMs; // read before millis(): the loop may update it in between
+    const int32_t idle = (int32_t)(millis() - last);
+    if (idle > (int32_t)(mode == 1 ? GUARD_SETUP_LIMIT_MS : GUARD_LOOP_LIMIT_MS))
+      guardReset((uint32_t)idle);
+  }
 }
 
 const char *diagResetReason()
@@ -220,6 +266,14 @@ void diagBegin()
   {
     prevUptimeS = rtc.lastMs / 1000UL;
     prevLastClock = rtc.lastClock;
+    if (rtc.guardFired == GUARD_MAGIC)
+    {
+      char tmp[120];
+      snprintf(tmp, sizeof(tmp), "LOOP GUARD reset: main loop did not move for %lu s, stuck at: %s",
+               (unsigned long)rtc.guardStuckS,
+               (rtc.build == (uint32_t)ROTATION_BUILD && rtc.guardCrumb) ? rtc.guardCrumb : "?");
+      guardText = tmp;
+    }
     if (rtc.build == (uint32_t)ROTATION_BUILD)
     {
       // pointers are string literals of this same firmware -> still valid
@@ -257,13 +311,17 @@ void diagBegin()
   }
 
   rtc.lastClock = 0;
+  rtc.guardFired = 0;
   setupStartMs = stageStartMs = millis();
+  progressMs = millis();
 
   // watch setup() too: a start that hangs restarts by itself instead of staying black
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
   if (esp_task_wdt_add(NULL) == ESP_OK)
     wdtMode = 1;
   rwdtStart();
+  guardModeShadow = 1;
+  xTaskCreatePinnedToCore(guardTask, "loopGuard", 2048, nullptr, 3, nullptr, 0); // core 0, the loop runs on core 1
 }
 
 void diagBootStage(const char *stage)
@@ -277,6 +335,7 @@ void diagBootStage(const char *stage)
   }
   currentStage = stage;
   stageStartMs = now;
+  progressMs = now;
   diagCrumb(0, stage);
   diagWatchdogFeed();
   if (!abnormalBoot)
@@ -370,6 +429,8 @@ void diagFsReady()
   }
   diagLogImportant("START build %d, boot #%lu, reset reason: %s, free heap %u B", (int)ROTATION_BUILD,
                    (unsigned long)bootCount, resetReasonCode(), (unsigned)ESP.getFreeHeap());
+  if (guardText.length())
+    diagLogImportant("%s", guardText.c_str());
   if (rtcWasValid)
   {
     char since[24] = "?";
@@ -412,6 +473,7 @@ void diagFlushNow()
 void diagLoop()
 {
   const uint32_t now = millis();
+  progressMs = now;
   rtc_wdt_feed();
   static uint32_t lastClockMs = 0;
   if (now - lastClockMs >= 1000 && uclock.getYear() >= 2020)
@@ -506,7 +568,9 @@ void diagWatchdogStart()
     esp_task_wdt_delete(NULL);
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
   enableLoopWDT();
+  progressMs = millis();
   wdtMode = 2;
+  guardModeShadow = 2;
   rwdtStart(); // fed in diagLoop() every loop pass
   diagBootStage("running");
 }
@@ -518,6 +582,7 @@ void diagWatchdogPause()
   else if (wdtMode == 2)
     disableLoopWDT();
   wdtMode = 0;
+  guardModeShadow = 0;
   rwdtStop();
 }
 
@@ -525,6 +590,7 @@ void diagWatchdogFeed()
 {
   if (wdtMode)
   {
+    progressMs = millis();
     esp_task_wdt_reset();
     rtc_wdt_feed();
   }
