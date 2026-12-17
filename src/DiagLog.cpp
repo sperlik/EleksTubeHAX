@@ -99,6 +99,7 @@ static void logCoreDumpSummary()
     return;
   if (esp_core_dump_get_summary(sum) == ESP_OK)
   {
+#if defined(__XTENSA__) // ESP32 / ESP32-S3: exception cause, address and backtrace are in the summary
     diagLogImportant("CRASH in task '%s' at PC 0x%08lx, cause %lu, address 0x%08lx (dump %u B, /api/coredump)",
                      sum->exc_task, (unsigned long)sum->exc_pc, (unsigned long)sum->ex_info.exc_cause,
                      (unsigned long)sum->ex_info.exc_vaddr, (unsigned)size);
@@ -109,6 +110,10 @@ static void logCoreDumpSummary()
       used += snprintf(bt + used, sizeof(bt) - used, " %08lx", (unsigned long)sum->exc_bt_info.bt[i]);
     bt[used] = 0;
     diagLogImportant("backtrace%s:%s", sum->exc_bt_info.corrupted ? " (corrupted)" : "", bt);
+#else // RISC-V chips: different summary layout
+    diagLogImportant("CRASH in task '%s' at PC 0x%08lx (dump %u B, /api/coredump)", sum->exc_task,
+                     (unsigned long)sum->exc_pc, (unsigned)size);
+#endif
   }
   else
     diagLogImportant("crash dump in flash (%u B), summary not readable - download /api/coredump", (unsigned)size);
