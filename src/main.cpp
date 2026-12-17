@@ -700,8 +700,9 @@ void loop()
   }
 #endif // CAPACITIVE_TOUCH_BUTTONS
 
-  diagCrumb(0, "leds/clock");
+  diagCrumb(0, "leds");
   backlights.loop();
+  diagCrumb(0, "clock: time / NTP / RTC chip");
   uclock.loop();
 
 #ifdef DIMMING

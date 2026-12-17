@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <soc/rtc_wdt.h>
 #include <stdarg.h>
 
 #include "Clock.h"
@@ -20,6 +21,9 @@ static const uint32_t FLUSH_EVERY_MS = 5UL * 60UL * 1000UL;  // regular save to 
 static const uint32_t FLUSH_SOON_MS = 5000UL;                // after an important event
 static const uint32_t HEALTH_EVERY_MS = 30UL * 60UL * 1000UL;
 static const uint32_t WDT_TIMEOUT_S = 120; // also covers the Wi-Fi connect wait in setup()
+// Hardware RTC watchdog as a backstop: resets the chip even when both CPU cores are frozen
+// (the task watchdog needs a working interrupt). Longer than the task watchdog, so that one normally reports first.
+static const uint32_t RWDT_TIMEOUT_MS = 180000;
 
 struct DiagRtc
 {
@@ -29,6 +33,7 @@ struct DiagRtc
   const char *crumb[2];      // last activity: [0] main loop, [1] fetch task
   uint32_t crumbMs[2];       // millis() when it was set
   uint32_t lastMs;           // millis() of the last log line / crumb (uptime just before a reset)
+  uint32_t lastClock;        // wall clock of the last main loop pass: day << 17 | seconds of the day (0 = unknown)
   char buf[DIAG_BUF];
 };
 RTC_NOINIT_ATTR static DiagRtc rtc;
@@ -48,6 +53,27 @@ static uint8_t wdtMode = 0; // 0 off, 1 watching setup() (manual feed), 2 watchi
 static bool abnormalBoot = false; // started after a crash / watchdog reset
 static uint32_t prevUptimeS = 0; // uptime before the reset (only after a software/crash reset)
 static String prevCrumbText;
+static uint32_t prevLastClock = 0;
+static uint32_t setupStartMs = 0, stageStartMs = 0, slowestStageMs = 0;
+static const char *slowestStage = nullptr, *currentStage = nullptr;
+
+static void rwdtStart()
+{
+  rtc_wdt_protect_off();
+  rtc_wdt_disable();
+  rtc_wdt_set_length_of_reset_signal(RTC_WDT_SYS_RESET_SIG, RTC_WDT_LENGTH_3_2us);
+  rtc_wdt_set_stage(RTC_WDT_STAGE0, RTC_WDT_STAGE_ACTION_RESET_SYSTEM); // keeps RTC memory (the log)
+  rtc_wdt_set_time(RTC_WDT_STAGE0, RWDT_TIMEOUT_MS);
+  rtc_wdt_enable();
+  rtc_wdt_protect_on();
+}
+
+static void rwdtStop()
+{
+  rtc_wdt_protect_off();
+  rtc_wdt_disable();
+  rtc_wdt_protect_on();
+}
 
 const char *diagResetReason()
 {
@@ -193,6 +219,7 @@ void diagBegin()
   if (rtcWasValid)
   {
     prevUptimeS = rtc.lastMs / 1000UL;
+    prevLastClock = rtc.lastClock;
     if (rtc.build == (uint32_t)ROTATION_BUILD)
     {
       // pointers are string literals of this same firmware -> still valid
@@ -229,14 +256,27 @@ void diagBegin()
     }
   }
 
+  rtc.lastClock = 0;
+  setupStartMs = stageStartMs = millis();
+
   // watch setup() too: a start that hangs restarts by itself instead of staying black
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
   if (esp_task_wdt_add(NULL) == ESP_OK)
     wdtMode = 1;
+  rwdtStart();
 }
 
 void diagBootStage(const char *stage)
 {
+  // measure how long each start-up step took
+  const uint32_t now = millis();
+  if (currentStage && now - stageStartMs > slowestStageMs)
+  {
+    slowestStageMs = now - stageStartMs;
+    slowestStage = currentStage;
+  }
+  currentStage = stage;
+  stageStartMs = now;
   diagCrumb(0, stage);
   diagWatchdogFeed();
   if (!abnormalBoot)
@@ -331,8 +371,19 @@ void diagFsReady()
   diagLogImportant("START build %d, boot #%lu, reset reason: %s, free heap %u B", (int)ROTATION_BUILD,
                    (unsigned long)bootCount, resetReasonCode(), (unsigned)ESP.getFreeHeap());
   if (rtcWasValid)
-    diagLog("before the reset: up %lu s; last activity: %s", (unsigned long)prevUptimeS,
+  {
+    char since[24] = "?";
+    if (prevLastClock)
+    {
+      const uint32_t sec = prevLastClock & 0x1FFFF;
+      snprintf(since, sizeof(since), "%02lu. %02lu:%02lu:%02lu", (unsigned long)(prevLastClock >> 17),
+               (unsigned long)(sec / 3600), (unsigned long)(sec / 60 % 60), (unsigned long)(sec % 60));
+    }
+    diagLog("before the reset: up %lu s, last loop pass %s; last activity: %s", (unsigned long)prevUptimeS, since,
             prevCrumbText.length() ? prevCrumbText.c_str() : "(other build - unknown)");
+  }
+  diagLog("setup took %lu s (slowest step: %s, %lu s)", (unsigned long)((millis() - setupStartMs) / 1000UL),
+          slowestStage ? slowestStage : "-", (unsigned long)(slowestStageMs / 1000UL));
   lastHealthMs = millis();
   lastFlushMs = millis();
 }
@@ -361,6 +412,14 @@ void diagFlushNow()
 void diagLoop()
 {
   const uint32_t now = millis();
+  rtc_wdt_feed();
+  static uint32_t lastClockMs = 0;
+  if (now - lastClockMs >= 1000 && uclock.getYear() >= 2020)
+  {
+    lastClockMs = now;
+    rtc.lastClock = ((uint32_t)uclock.getDay() << 17) |
+                    (uint32_t)(uclock.getHour24() * 3600UL + uclock.getMinute() * 60UL + uclock.getSecond());
+  }
   if (now - lastHealthMs >= HEALTH_EVERY_MS)
   {
     lastHealthMs = now;
@@ -448,6 +507,7 @@ void diagWatchdogStart()
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
   enableLoopWDT();
   wdtMode = 2;
+  rwdtStart(); // fed in diagLoop() every loop pass
   diagBootStage("running");
 }
 
@@ -458,10 +518,14 @@ void diagWatchdogPause()
   else if (wdtMode == 2)
     disableLoopWDT();
   wdtMode = 0;
+  rwdtStop();
 }
 
 void diagWatchdogFeed()
 {
   if (wdtMode)
+  {
     esp_task_wdt_reset();
+    rtc_wdt_feed();
+  }
 }
