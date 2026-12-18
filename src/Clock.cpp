@@ -1,5 +1,6 @@
 #include "Clock.h"
 #include "WiFi_WPS.h"
+#include "NetLock.h"
 
 //-----------------------------------------------------------------------------------------------
 // begin RTC chip stuff
@@ -347,7 +348,18 @@ time_t Clock::syncProvider()
     Serial.println("\nTime to update from NTP Server...");
     if (WifiState == connected)
     { // We have WiFi, so try to get NTP time.
-      if (ntpTimeClient.update())
+      if (!netLockTake(0))
+      { // the data download is resolving a host name / connecting right now -> do not wait, retry in 30 s
+        Serial.println("NTP: network busy, retry in 30 s. Using RTC time!");
+        millis_last_ntp = millis() - current_ntp_interval_ms + 30000UL;
+        if (millis_last_ntp == 0)
+          millis_last_ntp = 1; // 0 means "never synced"
+        rtc_now = RtcGet();
+        return rtc_now;
+      }
+      const bool ntpOk = ntpTimeClient.update(); // resolves NTP_SERVER (DNS) -> under the network lock
+      netLockGive();
+      if (ntpOk)
       {
         Serial.println("NTP update query was successful!");
         time_t ntp_now = ntpTimeClient.getEpochTime();

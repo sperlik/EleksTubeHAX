@@ -25,6 +25,7 @@
 #include "StoredConfig.h"
 #include "SetupPortal.h"
 #include "DiagLog.h"
+#include "NetLock.h"
 #include <esp_spi_flash.h>
 
 extern TFTs tfts;
@@ -205,7 +206,22 @@ static void saveSettings()
 // Data fetching (background task on core 0)
 //----------------------------------------------------------------------------
 
+static bool httpsGetUnlocked(const String &url, String &body, String &error);
+
+// The whole request runs under the network lock (DNS + connect + transfer): see NetLock.h.
 static bool httpsGet(const String &url, String &body, String &error)
+{
+  if (!netLockTake(20000))
+  {
+    error = "network busy";
+    return false;
+  }
+  const bool ok = httpsGetUnlocked(url, body, error);
+  netLockGive();
+  return ok;
+}
+
+static bool httpsGetUnlocked(const String &url, String &body, String &error)
 {
   // a TLS handshake needs ~40 kB of contiguous heap; do not even try when it is not there
   if (ESP.getMaxAllocHeap() < 40000)

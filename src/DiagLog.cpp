@@ -14,6 +14,9 @@
 #if CONFIG_IDF_TARGET_ESP32
 #define DIAG_HAS_RTC_WDT 1
 #include <soc/rtc_wdt.h>
+#include <soc/rtc.h>
+#include <soc/rtc_cntl_reg.h>
+#include <esp32/clk.h>
 #else
 #define DIAG_HAS_RTC_WDT 0
 #endif
@@ -25,7 +28,7 @@
 #define ROTATION_BUILD 0
 #endif
 
-static const uint32_t DIAG_MAGIC = 0xD1A6C0E1UL; // change whenever DiagRtc changes (old content is dropped)
+static const uint32_t DIAG_MAGIC = 0xD1A6C0E2UL; // change whenever DiagRtc changes (old content is dropped)
 static const uint16_t DIAG_BUF = 3584;           // RTC slow memory holds the newest lines
 static const char *DIAG_FILE = "/diag.log";
 static const uint32_t FLUSH_EVERY_MS = 5UL * 60UL * 1000UL;  // regular save to flash
@@ -54,6 +57,13 @@ struct DiagRtc
   uint32_t guardFired;       // GUARD_MAGIC when the loop guard reset the clock
   uint32_t guardStuckS;      // how long the main loop did not move
   const char *guardCrumb;    // where it was stuck
+  // stall analysis: RTC slow clock ticks keep counting through a system reset (not a power cut)
+  uint64_t loopTicks;        // RTC time of the last main loop pass
+  uint64_t guardTicks;       // RTC time when the guard task last ran
+  uint32_t guardAliveMs;     // millis() when the guard task last ran
+  uint32_t guardMaxIdleMs;   // longest loop idle time the guard has seen
+  uint8_t guardMode;         // guard mode at that time (0 off, 1 setup, 2 loop)
+  uint8_t rwdtOn;            // hardware RTC watchdog enabled (as read from its register)
   char buf[DIAG_BUF];
 };
 RTC_NOINIT_ATTR static DiagRtc rtc;
@@ -75,6 +85,7 @@ static uint32_t prevUptimeS = 0; // uptime before the reset (only after a softwa
 static String prevCrumbText;
 static uint32_t prevLastClock = 0;
 static String guardText; // set when the previous reset came from the loop guard
+static String stallText; // timing of the previous run's end (crash/watchdog/guard resets)
 static TaskHandle_t fetchTaskHandle = nullptr;
 
 void diagSetFetchTask(void *taskHandle) { fetchTaskHandle = (TaskHandle_t)taskHandle; }
@@ -144,6 +155,36 @@ static void rwdtStop()
 #endif
 }
 
+static inline uint64_t rtcTicks()
+{
+#if DIAG_HAS_RTC_WDT
+  return rtc_time_get();
+#else
+  return 0;
+#endif
+}
+
+// seconds between two RTC tick values
+static uint32_t ticksToS(uint64_t from, uint64_t to)
+{
+#if DIAG_HAS_RTC_WDT
+  if (!from || to < from)
+    return 0;
+  return (uint32_t)(rtc_time_slowclk_to_us(to - from, esp_clk_slowclk_cal_get()) / 1000000ULL);
+#else
+  return 0;
+#endif
+}
+
+static inline bool rwdtEnabledNow()
+{
+#if DIAG_HAS_RTC_WDT
+  return REG_GET_BIT(RTC_CNTL_WDTCONFIG0_REG, RTC_CNTL_WDT_EN) != 0;
+#else
+  return false;
+#endif
+}
+
 static inline void rwdtFeed()
 {
 #if DIAG_HAS_RTC_WDT
@@ -182,10 +223,16 @@ static void guardTask(void *)
   {
     vTaskDelay(pdMS_TO_TICKS(2000));
     const uint8_t mode = guardModeShadow;
+    rtc.guardAliveMs = millis();
+    rtc.guardTicks = rtcTicks();
+    rtc.guardMode = mode;
+    rtc.rwdtOn = rwdtEnabledNow();
     if (mode == 0)
       continue;
     const uint32_t last = progressMs; // read before millis(): the loop may update it in between
     const int32_t idle = (int32_t)(millis() - last);
+    if (idle > 0 && (uint32_t)idle > rtc.guardMaxIdleMs)
+      rtc.guardMaxIdleMs = (uint32_t)idle;
     if (idle > (int32_t)(mode == 1 ? GUARD_SETUP_LIMIT_MS : GUARD_LOOP_LIMIT_MS))
       guardReset((uint32_t)idle);
   }
@@ -339,6 +386,17 @@ void diagBegin()
   {
     prevUptimeS = rtc.lastMs / 1000UL;
     prevLastClock = rtc.lastClock;
+    {
+      const uint64_t nowTicks = rtcTicks();
+      char tmp[200];
+      snprintf(tmp, sizeof(tmp),
+               "stall analysis: loop stopped %lu s before this start, guard last ran %lu s before this start "
+               "(at uptime %lu s, mode %u, longest loop idle seen %lu s), hw watchdog %s",
+               (unsigned long)ticksToS(rtc.loopTicks, nowTicks), (unsigned long)ticksToS(rtc.guardTicks, nowTicks),
+               (unsigned long)(rtc.guardAliveMs / 1000UL), rtc.guardMode, (unsigned long)(rtc.guardMaxIdleMs / 1000UL),
+               rtc.rwdtOn ? "on" : "OFF");
+      stallText = tmp;
+    }
     if (rtc.guardFired == GUARD_MAGIC)
     {
       char tmp[120];
@@ -385,6 +443,9 @@ void diagBegin()
 
   rtc.lastClock = 0;
   rtc.guardFired = 0;
+  rtc.loopTicks = rtc.guardTicks = 0;
+  rtc.guardAliveMs = rtc.guardMaxIdleMs = 0;
+  rtc.guardMode = rtc.rwdtOn = 0;
   setupStartMs = stageStartMs = millis();
   progressMs = millis();
 
@@ -506,6 +567,8 @@ void diagFsReady()
     diagLogImportant("%s", guardText.c_str());
   if (resetReason == ESP_RST_PANIC || resetReason == ESP_RST_TASK_WDT || resetReason == ESP_RST_INT_WDT)
     logCoreDumpSummary();
+  if (stallText.length() && resetReason != ESP_RST_SW)
+    diagLog("%s", stallText.c_str());
   if (rtcWasValid)
   {
     char since[24] = "?";
@@ -554,6 +617,7 @@ void diagLoop()
   if (now - lastClockMs >= 1000 && uclock.getYear() >= 2020)
   {
     lastClockMs = now;
+    rtc.loopTicks = rtcTicks();
     rtc.lastClock = ((uint32_t)uclock.getDay() << 17) |
                     (uint32_t)(uclock.getHour24() * 3600UL + uclock.getMinute() * 60UL + uclock.getSecond());
   }
@@ -636,6 +700,9 @@ void diagStatus(JsonObject o)
   o["wifi_disconnects"] = wifiDisconnects;
   o["last_disconnect_reason"] = lastDisconnectReason;
   o["watchdog_s"] = wdtMode ? WDT_TIMEOUT_S : 0;
+  o["hw_watchdog"] = rwdtEnabledNow();
+  o["guard_mode"] = guardModeShadow;
+  o["guard_seen_s"] = (millis() - rtc.guardAliveMs) / 1000UL; // should be 0..2
   o["activity"] = rtc.crumb[0] ? rtc.crumb[0] : "-";
   o["fetch_activity"] = rtc.crumb[1] ? rtc.crumb[1] : "-";
   o["log_bytes"] = rtc.len;
@@ -657,6 +724,8 @@ void diagWatchdogStart()
   wdtMode = 2;
   guardModeShadow = 2;
   rwdtStart(); // fed in diagLoop() every loop pass
+  diagLog("watchdogs: task %lu s, loop guard %lu s, hw %s", (unsigned long)WDT_TIMEOUT_S,
+          (unsigned long)(GUARD_LOOP_LIMIT_MS / 1000UL), rwdtEnabledNow() ? "on 180 s" : "OFF");
   diagBootStage("running");
 }
 

@@ -22,6 +22,7 @@
 #include "SetupPortal.h"
 #include "InfoRotation.h"
 #include "DiagLog.h"
+#include "NetLock.h"
 
 #ifdef GEOLOCATION_ENABLED
 #include "IPGeolocation_AO.h"
@@ -1135,7 +1136,22 @@ void checkDimmingNeeded()
 #endif // DIMMING
 
 #ifdef GEOLOCATION_ENABLED
+static bool GetGeoLocationTimeZoneOffsetUnlocked();
+
+// Host name lookup + HTTP request under the network lock (see NetLock.h); skip when busy for long.
 bool GetGeoLocationTimeZoneOffset()
+{
+  if (!netLockTake(15000))
+  {
+    Serial.println("Geolocation: network busy, skipped.");
+    return false;
+  }
+  const bool ok = GetGeoLocationTimeZoneOffsetUnlocked();
+  netLockGive();
+  return ok;
+}
+
+static bool GetGeoLocationTimeZoneOffsetUnlocked()
 {
   Serial.println("\nStarting Geolocation API query...");
 
