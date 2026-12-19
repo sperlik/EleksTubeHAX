@@ -123,6 +123,15 @@ public:
   const uint8_t max_intensity = 8; // 0 to 7
 
 private:
+  // Send the pixel data to the LEDs only when it changed (and every 10 s as a refresh); animations at most
+  // ~30 times per second. Before: show() ~50x per second in every pattern - the clock froze inside the LED
+  // code twice (17.12., 19.12.), see the diagnostic log.
+  void sendIfChanged(bool animated);
+  uint8_t lastSent[NUM_BACKLIGHT_LEDS * 4] = {0};
+  uint8_t lastSentBrightness = 0;
+  uint32_t lastSentMs = 0;
+  bool forceSend = true;
+
   bool dimming = false;
 #ifdef BACKLIGHT_DIMMED_INTENSITY
   uint8_t dimmed_intensity = BACKLIGHT_DIMMED_INTENSITY; // level used at night (runtime changeable)

@@ -6,6 +6,7 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <esp_core_dump.h>
+#include <esp_spi_flash.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <sdkconfig.h>
@@ -97,6 +98,25 @@ bool diagCoreDumpInfo(size_t &addr, size_t &size)
 }
 
 // After a crash: the panic handler stored a core dump in flash - log where it happened.
+// simple checksum of the stored dump: tells a new dump from one that was already reported
+static uint32_t coreDumpChecksum(size_t addr, size_t size)
+{
+  uint8_t *buf = (uint8_t *)malloc(1024);
+  if (!buf)
+    return 0;
+  uint32_t h = 2166136261UL; // FNV-1a
+  for (size_t off = 0; off < size; off += 1024)
+  {
+    const size_t n = (size - off) < 1024 ? (size - off) : 1024;
+    if (spi_flash_read(addr + off, buf, n) != ESP_OK)
+      break;
+    for (size_t i = 0; i < n; i++)
+      h = (h ^ buf[i]) * 16777619UL;
+  }
+  free(buf);
+  return h ^ (uint32_t)size;
+}
+
 static void logCoreDumpSummary()
 {
   size_t addr, size;
@@ -104,6 +124,22 @@ static void logCoreDumpSummary()
   {
     diagLog("crash dump: none in flash");
     return;
+  }
+  const uint32_t sum32 = coreDumpChecksum(addr, size);
+  {
+    Preferences p;
+    if (p.begin("hax_diag", false))
+    {
+      const uint32_t reported = p.getUInt("cd_sum", 0);
+      if (sum32 && reported == sum32)
+      {
+        p.end();
+        diagLog("crash dump: only the old one in flash (already reported) - this reset wrote none");
+        return;
+      }
+      p.putUInt("cd_sum", sum32);
+      p.end();
+    }
   }
   esp_core_dump_summary_t *sum = (esp_core_dump_summary_t *)calloc(1, sizeof(esp_core_dump_summary_t));
   if (!sum)

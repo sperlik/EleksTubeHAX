@@ -1,4 +1,5 @@
 #include "Backlights.h"
+#include "DiagLog.h"
 
 void Backlights::begin(StoredConfig::Config::Backlights *config_)
 {
@@ -65,15 +66,36 @@ uint8_t Backlights::getEffectiveIntensity()
   return dimming ? dimmed_intensity : config->intensity;
 }
 
+void Backlights::sendIfChanged(bool animated)
+{
+  const uint32_t now = millis();
+  const uint16_t n = numBytes <= sizeof(lastSent) ? numBytes : sizeof(lastSent);
+  const bool same = !forceSend && getBrightness() == lastSentBrightness && memcmp(getPixels(), lastSent, n) == 0;
+  if (same && now - lastSentMs < 10000UL)
+    return; // nothing changed (a refresh every 10 s anyway)
+  if (animated && !forceSend && now - lastSentMs < 33UL)
+    return; // animation: at most ~30 updates per second
+  memcpy(lastSent, getPixels(), n);
+  lastSentBrightness = getBrightness();
+  lastSentMs = now;
+  forceSend = false;
+  diagCrumb(0, "leds: send to LEDs (show)");
+  show();
+  diagCrumb(0, "leds: compute");
+}
+
 void Backlights::loop()
 {
   //   enum patterns { dark, test, constant, rainbow, pulse, breath, num_patterns };
+  diagCrumb(0, "leds: compute");
+  if (pattern_needs_init)
+    forceSend = true; // pattern, color, intensity or on/off changed
   if (off || config->pattern == dark)
   {
     if (pattern_needs_init)
     {
       clear();
-      show();
+      sendIfChanged(false);
     }
   }
   else if (config->pattern == test)
@@ -94,7 +116,7 @@ void Backlights::loop()
     {
       setBrightness(0xFF >> max_intensity - config->intensity - 1);
     }
-    show();
+    sendIfChanged(false);
   }
   else if (config->pattern == rainbow)
   {
@@ -128,7 +150,7 @@ void Backlights::pulsePattern()
   }
   setBrightness((uint8_t)val);
 
-  show();
+  sendIfChanged(true);
 }
 
 void Backlights::breathPattern()
@@ -156,7 +178,7 @@ void Backlights::breathPattern()
   }
   setBrightness(brightness);
 
-  show();
+  sendIfChanged(true);
 }
 
 void Backlights::testPattern()
@@ -270,7 +292,7 @@ void Backlights::rainbowPattern()
   {
     setBrightness(0xFF >> max_intensity - config->intensity - 1);
   }
-  show();
+  sendIfChanged(true);
 }
 
 const String Backlights::patterns_str[Backlights::num_patterns] =
