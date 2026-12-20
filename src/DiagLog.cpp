@@ -674,10 +674,12 @@ void diagLoop()
 
 void diagWifiConnected(const char *ip, int rssi)
 {
+  const float txDbm = WiFi.getTxPower() / 4.0f; // unit 0.25 dBm
   if (disconnectsSinceConnect > 1)
-    diagLogImportant("Wi-Fi connected (%s, %d dBm) after %u failed attempts", ip, rssi, disconnectsSinceConnect);
+    diagLogImportant("Wi-Fi connected (%s, %d dBm, TX %.1f dBm) after %u failed attempts", ip, rssi, txDbm,
+                     disconnectsSinceConnect);
   else
-    diagLog("Wi-Fi connected (%s, %d dBm)", ip, rssi);
+    diagLog("Wi-Fi connected (%s, %d dBm, TX %.1f dBm)", ip, rssi, txDbm);
   disconnectsSinceConnect = 0;
 }
 
@@ -733,6 +735,7 @@ void diagStatus(JsonObject o)
   o["heap_max_block"] = ESP.getMaxAllocHeap();
   o["wifi_connected"] = WiFi.isConnected();
   o["rssi"] = WiFi.isConnected() ? WiFi.RSSI() : 0;
+  o["tx_power_dbm"] = WiFi.getTxPower() / 4.0f;
   o["wifi_disconnects"] = wifiDisconnects;
   o["last_disconnect_reason"] = lastDisconnectReason;
   o["watchdog_s"] = wdtMode ? WDT_TIMEOUT_S : 0;
