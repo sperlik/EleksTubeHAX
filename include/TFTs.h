@@ -66,6 +66,12 @@ public:
   uint8_t NumberOfClockFaces = 0;
   void LoadNextImage();
   void InvalidateImageInBuffer(); // force reload from Flash with new dimming settings
+
+  // Diagnostics of failing image loads (clock face BMPs from LittleFS), read by the rotation module.
+  uint16_t imageFailStreak = 0; // failed loads in a row (0 after a good one)
+  uint32_t imageFailTotal = 0;
+  char imageFailFile[24] = "";
+  char imageFailReason[32] = "";
   void ProcessUpdatedDimming();
 
   String clockFaceToName(uint8_t clockFace);
@@ -90,6 +96,7 @@ private:
   int8_t CountNumberOfClockFaces();
   bool LoadImageIntoBuffer(uint8_t file_index);
   bool LoadImageFileIntoBuffer(const char *filename);
+  bool noteImageFail(const char *filename, const char *reason); // always returns false
   void DrawImage(uint8_t file_index);
   uint16_t read16(fs::File &f);
   uint32_t read32(fs::File &f);

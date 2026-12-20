@@ -32,8 +32,8 @@
 static const uint32_t DIAG_MAGIC = 0xD1A6C0E2UL; // change whenever DiagRtc changes (old content is dropped)
 static const uint16_t DIAG_BUF = 3584;           // RTC slow memory holds the newest lines
 static const char *DIAG_FILE = "/diag.log";
-static const uint32_t FLUSH_EVERY_MS = 5UL * 60UL * 1000UL;  // regular save to flash
-static const uint32_t FLUSH_SOON_MS = 5000UL;                // after an important event
+static const uint32_t FLUSH_EVERY_MS = 60UL * 60UL * 1000UL; // regular save to flash (was 5 min: fewer flash writes)
+static const uint32_t FLUSH_SOON_MS = 30000UL;               // after an important event (several events -> one write)
 static const uint32_t HEALTH_EVERY_MS = 30UL * 60UL * 1000UL;
 static const uint32_t WDT_TIMEOUT_S = 120; // also covers the Wi-Fi connect wait in setup()
 // Hardware RTC watchdog as a backstop: resets the chip even when both CPU cores are frozen

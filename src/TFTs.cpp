@@ -367,6 +367,16 @@ bool TFTs::DrawImageFile(const char *path)
   return true;
 }
 
+bool TFTs::noteImageFail(const char *filename, const char *reason)
+{
+  if (imageFailStreak < 0xFFFF)
+    imageFailStreak++;
+  imageFailTotal++;
+  strlcpy(imageFailFile, filename, sizeof(imageFailFile));
+  strlcpy(imageFailReason, reason, sizeof(imageFailReason));
+  return false;
+}
+
 bool TFTs::LoadImageFileIntoBuffer(const char *filename)
 {
   uint32_t StartTime = millis();
@@ -384,7 +394,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   {
     Serial.print("File not found: ");
     Serial.println(filename);
-    return (false);
+    return noteImageFail(filename, "open failed");
   }
 
   uint32_t seekOffset, headerSize, paletteSize = 0;
@@ -400,7 +410,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
     Serial.print("Can't openfile. Make sure you upload the LittleFS image with BMPs. : ");
     Serial.println(filename);
     bmpFS.close();
-    return (false);
+    return noteImageFail(filename, "cannot read");
   }
 
   if (magic != 0x4D42)
@@ -408,7 +418,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
     Serial.print("File not a BMP. Magic: ");
     Serial.println(magic);
     bmpFS.close();
-    return (false);
+    return noteImageFail(filename, "not a BMP (bad magic)");
   }
 
   read32(bmpFS);              // filesize in bytes
@@ -442,7 +452,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   {
     Serial.println("BMP format not recognized.");
     bmpFS.close();
-    return (false);
+    return noteImageFail(filename, "BMP format not recognized");
   }
 
   uint32_t palette[256];
@@ -469,7 +479,11 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   // row is decremented as the BMP image is drawn bottom up
   for (row = h - 1; row >= 0; row--)
   {
-    bmpFS.read(lineBuffer, sizeof(lineBuffer));
+    if (bmpFS.read(lineBuffer, sizeof(lineBuffer)) != sizeof(lineBuffer))
+    {
+      bmpFS.close();
+      return noteImageFail(filename, "short read (file damaged?)");
+    }
     uint8_t *bptr = lineBuffer;
 
     // Convert 24 to 16 bit colours while copying to output buffer.
@@ -518,6 +532,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   } // row
 
   bmpFS.close();
+  imageFailStreak = 0;
 #ifdef DEBUG_OUTPUT_IMAGES
   Serial.print("img load time: ");
   Serial.println(millis() - StartTime);

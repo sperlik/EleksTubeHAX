@@ -977,8 +977,110 @@ bool InfoRotation::consumeTimeRedraw()
   return r;
 }
 
+// Clock face images that fail to load (19./20.12.: all displays blank while the program ran normally,
+// crash 'assert failed: lfs_file_read ... lfs_mlist_isopen'): log them and remount LittleFS when it repeats.
+static bool remountFs()
+{
+  LittleFS.end();
+  const bool ok = LittleFS.begin(false, "/littlefs", 5, "littlefs");
+  tfts.InvalidateImageInBuffer();
+  return ok;
+}
+
+static void sendJson(int code, JsonDocument &doc);
+
+static void watchImageLoads()
+{
+  static uint32_t lastCheckMs = 0, lastLogMs = 0, lastRemountMs = 0, loggedTotal = 0;
+  static bool remounted = false;
+  const uint32_t now = millis();
+  if (now - lastCheckMs < 2000UL)
+    return;
+  lastCheckMs = now;
+  if (tfts.imageFailTotal != loggedTotal && (lastLogMs == 0 || now - lastLogMs >= 60000UL))
+  {
+    diagLogImportant("image load failed: %s (%s), %u in a row, %lu in total", tfts.imageFailFile,
+                     tfts.imageFailReason, tfts.imageFailStreak, (unsigned long)tfts.imageFailTotal);
+    loggedTotal = tfts.imageFailTotal;
+    lastLogMs = now;
+  }
+  if (tfts.imageFailStreak >= 3 && (!remounted || now - lastRemountMs >= 10UL * 60UL * 1000UL))
+  {
+    const bool ok = remountFs();
+    diagLogImportant("images keep failing -> file system remounted (%s)", ok ? "OK" : "FAILED");
+    remounted = true;
+    lastRemountMs = now;
+    tfts.imageFailStreak = 0;
+    infoRotation.redraw();
+  }
+}
+
+// Read every file of the file system completely (GET /api/fs/check): damaged files vs. a temporary fault.
+static void handleFsCheck()
+{
+  const uint32_t t0 = millis();
+  JsonDocument doc;
+  JsonArray errors = doc["errors"].to<JsonArray>();
+  uint32_t files = 0, bytes = 0, bad = 0;
+  uint8_t *buf = (uint8_t *)malloc(1024);
+  File root = LittleFS.open("/");
+  if (!root || !buf)
+  {
+    doc["ok"] = false;
+    doc["error"] = !buf ? "out of memory" : "cannot open the file system root";
+  }
+  else
+  {
+    for (File f = root.openNextFile(); f; f = root.openNextFile())
+    {
+      diagWatchdogFeed();
+      files++;
+      const size_t size = f.size();
+      size_t got = 0;
+      bool bmpOk = true;
+      while (got < size)
+      {
+        const size_t n = f.read(buf, 1024);
+        if (n == 0)
+          break;
+        if (got == 0 && n >= 2 && String(f.name()).endsWith(".bmp"))
+          bmpOk = buf[0] == 'B' && buf[1] == 'M';
+        got += n;
+      }
+      bytes += got;
+      if (got != size || !bmpOk)
+      {
+        bad++;
+        if (errors.size() < 12)
+        {
+          JsonObject e = errors.add<JsonObject>();
+          e["file"] = f.name();
+          e["size"] = size;
+          e["read"] = got;
+          if (!bmpOk)
+            e["error"] = "not a BMP";
+        }
+      }
+      f.close();
+    }
+    root.close();
+    doc["ok"] = bad == 0;
+  }
+  free(buf);
+  doc["files"] = files;
+  doc["bytes"] = bytes;
+  doc["bad"] = bad;
+  doc["ms"] = millis() - t0;
+  doc["image_failures_total"] = tfts.imageFailTotal;
+  diagLogImportant("file system check: %lu files, %lu B, %lu bad, %lu ms", (unsigned long)files,
+                   (unsigned long)bytes, (unsigned long)bad, (unsigned long)(millis() - t0));
+  sendJson(200, doc);
+}
+
 void InfoRotation::loop(bool menuIdle, bool displaysOn)
 {
+  watchImageLoads();
+
   // every minute: are all display CS pins still plain GPIO outputs? (a blank D5 after a crash)
   static uint32_t lastPinCheckMs = 0;
   if (millis() - lastPinCheckMs >= 60000UL)
@@ -1162,7 +1264,7 @@ a{color:var(--acc2)}
 <div class="row"><label>Běží</label><b id="upt">–</b></div>
 <div class="row"><a href="/api/log" target="_blank" style="color:var(--acc2)">Otevřít diagnostický log</a><a href="/api/diag" target="_blank" style="color:var(--mut)">JSON</a></div>
 <div class="row" id="cdrow" style="display:none"><label>Záznam pádu</label><a href="/api/coredump" style="color:var(--acc2)">Stáhnout</a></div>
-<div class="flex"><button class="sec" onclick="reinitDisp()">Znovu nastavit displeje</button><button onclick="restartClock()">Restartovat hodiny</button></div>
+<div class="flex"><button class="sec" onclick="fsCheck()">Zkontrolovat soubory</button><button class="sec" onclick="reinitDisp()">Znovu nastavit displeje</button><button onclick="restartClock()">Restartovat hodiny</button></div>
 <div class="msg" id="diagmsg"></div></section>
 </main><script>
 let s={};const $=id=>document.getElementById(id);const b=e=>e.checked?1:0;
@@ -1187,6 +1289,7 @@ $('upbtn').disabled=!s.ota;$('pinrow').style.display=s.pin_set?'':'none';}
 async function load(){try{s=await (await fetch('/api/status')).json();render();}catch(e){}}
 async function restartClock(){if(!confirm('Restartovat hodiny?'))return;$('diagmsg').textContent='Restartuji…';try{await fetch('/api/restart',{method:'POST'});}catch(e){}
 setTimeout(()=>{$('diagmsg').textContent='Čekám, až hodiny naběhnou…';const t=setInterval(async()=>{try{const r=await fetch('/api/status');if(r.ok){clearInterval(t);location.reload();}}catch(e){}},2000);},4000);}
+async function fsCheck(){$('diagmsg').textContent='Čtu všechny soubory… (pár sekund)';try{const r=await fetch('/api/fs/check');const j=await r.json();$('diagmsg').textContent=(j.ok?'V pořádku: ':'CHYBY: ')+j.files+' souborů, '+Math.round(j.bytes/1024)+' kB, vadných '+j.bad+(j.errors&&j.errors.length?' – '+j.errors.map(e=>e.file+(e.error?' ('+e.error+')':' ('+e.read+'/'+e.size+' B)')).join(', '):'')+', '+j.ms+' ms';}catch(e){$('diagmsg').textContent='Chyba: '+e;}}
 async function reinitDisp(){$('diagmsg').textContent='Nastavuji displeje…';try{const r=await fetch('/api/displays/reinit',{method:'POST'});const j=await r.json();$('diagmsg').textContent=j.pins_ok?'Hotovo – vývody displejů v pořádku.':'Hotovo – vývody byly špatně: '+j.pins;}catch(e){$('diagmsg').textContent='Chyba: '+e;}}
 async function post(u,d){const r=await fetch(u,{method:'POST',body:new URLSearchParams(d)});if(r.ok){s=await r.json();render();}}
 async function find(){const q=$('q').value.trim();if(q.length<2)return;$('res').textContent='Hledám…';
@@ -1251,6 +1354,7 @@ static void handleStatus()
   doc["rotation_api"] = 1;
   doc["build"] = ROTATION_BUILD;
   diagStatus(doc["diag"].to<JsonObject>());
+  doc["diag"]["image_failures"] = tfts.imageFailTotal;
   doc["ota"] = esp_ota_get_running_partition() != nullptr &&
                esp_ota_get_running_partition()->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY;
   doc["pin_set"] = settings.pin[0] != 0;
@@ -2076,6 +2180,7 @@ void InfoRotation::startServerIfPossible()
               if (!ok)
                 doc["pins"] = report;
               sendJson(200, doc); });
+  server.on("/api/fs/check", HTTP_GET, handleFsCheck);
   server.on("/api/coredump", HTTP_GET, []()
             {
               size_t addr, size;
