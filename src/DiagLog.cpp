@@ -228,6 +228,9 @@ static inline void rwdtFeed()
 #endif
 }
 
+static void (*beforeRestartHook)() = nullptr;
+void diagSetBeforeRestart(void (*fn)()) { beforeRestartHook = fn; }
+
 static uint8_t guardModeShadow = 0; // copy of wdtMode for the guard task (0 = not watching)
 
 // Hard reset by the RTC hardware watchdog with a very short timeout: no software shutdown path,
@@ -237,6 +240,8 @@ static void guardReset(uint32_t stuckMs)
   rtc.guardFired = GUARD_MAGIC;
   rtc.guardStuckS = stuckMs / 1000UL;
   rtc.guardCrumb = rtc.crumb[0];
+  if (beforeRestartHook)
+    beforeRestartHook();
 #if DIAG_HAS_RTC_WDT
   rtc_wdt_protect_off();
   rtc_wdt_disable();

@@ -2113,6 +2113,7 @@ static void handleUpdateDone()
   Serial.println("OTA: done, restarting");
   diagLog("update: OK (%u B), restarting", (unsigned)otaWritten);
   delay(800);
+  tfts.chip_select.holdForRestart(); // displays must not see the pin toggling during the reset
   ESP.restart();
 }
 
@@ -2165,6 +2166,7 @@ void InfoRotation::startServerIfPossible()
               doc["ok"] = true;
               sendJson(200, doc);
               delay(300);
+              tfts.chip_select.holdForRestart();
               ESP.restart(); });
   server.on("/api/displays/reinit", HTTP_POST, []()
             {
@@ -2239,8 +2241,11 @@ void InfoRotation::stopServer()
   serverStopped = true;
 }
 
+static void holdDisplaysBeforeRestart() { tfts.chip_select.holdForRestart(); }
+
 void InfoRotation::begin()
 {
+  diagSetBeforeRestart(holdDisplaysBeforeRestart); // used by the loop guard's reset
   loadSettings();
   backlights.setCustomColor(settings.ledRgb);
 #if defined(DIMMING) && defined(WEB_SETUP_PORTAL)

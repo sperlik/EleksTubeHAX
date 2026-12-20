@@ -40,5 +40,7 @@ void diagBootStage(const char *stage);
 // Watchdog: diagBegin() already watches setup(); diagWatchdogStart() at the end of setup()
 // switches to watching loop(). Restarts the clock when it is stuck longer than the timeout.
 void diagWatchdogStart();
+// Called right before a planned restart (also the loop guard's reset), e.g. to latch the display CS lines.
+void diagSetBeforeRestart(void (*fn)());
 void diagWatchdogPause();  // before code that legitimately blocks for long (setup portal)
 void diagWatchdogFeed();   // inside long but healthy operations (uploads)

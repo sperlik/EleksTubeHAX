@@ -451,7 +451,14 @@
 
 #define SMOOTH_FONT
 
+#ifdef IPSTUBE_GEN3
 #define SPI_FREQUENCY 40000000
+#else
+// 27 MHz instead of 40 MHz: more margin on the display lines. The info rotation redraws all six displays on
+// every screen change (much more SPI traffic than the plain clock); displays occasionally stayed blank until
+// the power was cut (Dec 2026).
+#define SPI_FREQUENCY 27000000
+#endif
 
 #define SPI_READ_FREQUENCY 20000000
 

@@ -59,6 +59,10 @@ public:
   void disableAllCSPins();
 
   void reclaimPins();
+  // Before a planned restart: all per-digit CS lines inactive and latched (gpio_hold) so they stay
+  // inactive while the chip resets and boots - the boot ROM toggles some of these pins (GPIO2/14/15).
+  // Released again in begin().
+  void holdForRestart();
   // Diagnostics: are all per-digit CS pins still plain GPIO outputs? Writes a short report
   // (e.g. "D5/GPIO2 mux=1") of the pins that are not. Always true when not checkable.
   bool checkPins(char *report, size_t size);

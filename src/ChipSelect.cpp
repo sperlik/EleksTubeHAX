@@ -161,11 +161,23 @@ void ChipSelect::begin()
     Serial.print(lcdEnablePins[i]);
     Serial.println(" as OUTPUT, default disabled");
 #endif
+    gpio_hold_dis(static_cast<gpio_num_t>(lcdEnablePins[i])); // latched by holdForRestart() before a restart
     gpio_reset_pin(static_cast<gpio_num_t>(lcdEnablePins[i]));
     pinMode(lcdEnablePins[i], OUTPUT);
     digitalWrite(lcdEnablePins[i], DIGIT_CS_INACTIVE_LEVEL);
   }
 #endif // CS_DIRECT_GPIO
+}
+
+void ChipSelect::holdForRestart()
+{
+#ifdef CS_DIRECT_GPIO
+  for (int i = 0; i < numLCDs; ++i)
+  {
+    digitalWrite(lcdEnablePins[i], DIGIT_CS_INACTIVE_LEVEL);
+    gpio_hold_en(static_cast<gpio_num_t>(lcdEnablePins[i]));
+  }
+#endif
 }
 
 void ChipSelect::clear(bool update_)

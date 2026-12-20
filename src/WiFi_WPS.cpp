@@ -65,11 +65,6 @@ void WiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
     WifiState = connected;
     WifiReconnectIntervalMs = WIFI_RETRY_CONNECTION_SEC * 1000UL;
     WifiReconnectInProgress = false;
-#ifdef HARDWARE_IPSTUBE_CLOCK
-    // Lower transmit power (default 19.5 dBm): smaller current peaks. Test of the supply theory - displays that
-    // only recover after a power cut and occasional flash read errors (see the diagnostic log, Dec 2026).
-    WiFi.setTxPower(WIFI_POWER_15dBm);
-#endif
     diagWifiConnected(WiFi.localIP().toString().c_str(), WiFi.RSSI());
     break;
   case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
