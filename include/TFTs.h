@@ -72,6 +72,9 @@ public:
   uint32_t imageFailTotal = 0;
   char imageFailFile[24] = "";
   char imageFailReason[32] = "";
+  uint32_t imageRetryOk = 0; // loads that failed once and worked on the retry
+  char imageRetryFile[24] = "";
+  char imageRetryReason[32] = "";
   void ProcessUpdatedDimming();
 
   String clockFaceToName(uint8_t clockFace);
@@ -95,7 +98,10 @@ private:
   bool FileExists(const char *path);
   int8_t CountNumberOfClockFaces();
   bool LoadImageIntoBuffer(uint8_t file_index);
-  bool LoadImageFileIntoBuffer(const char *filename);
+  bool LoadImageFileIntoBuffer(const char *filename);     // one retry on failure
+  bool LoadImageFileIntoBufferOnce(const char *filename);
+  bool imageError(const char *reason) { pendingImageError = reason; return false; }
+  const char *pendingImageError = "";
   bool noteImageFail(const char *filename, const char *reason); // always returns false
   void DrawImage(uint8_t file_index);
   uint16_t read16(fs::File &f);

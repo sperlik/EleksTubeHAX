@@ -88,6 +88,14 @@ static uint32_t prevLastClock = 0;
 static String guardText; // set when the previous reset came from the loop guard
 static String stallText; // timing of the previous run's end (crash/watchdog/guard resets)
 static TaskHandle_t fetchTaskHandle = nullptr;
+static TaskHandle_t guardTaskHandle = nullptr;
+
+// free stack (bytes) of a task by name, 0 when unknown
+static unsigned stackFree(const char *name)
+{
+  TaskHandle_t t = xTaskGetHandle(name);
+  return t ? (unsigned)uxTaskGetStackHighWaterMark(t) : 0u;
+}
 
 void diagSetFetchTask(void *taskHandle) { fetchTaskHandle = (TaskHandle_t)taskHandle; }
 
@@ -371,7 +379,7 @@ static int timePrefix(char *out, size_t size)
 
 static void vlog(bool important, const char *fmt, va_list ap)
 {
-  char line[192];
+  char line[256];
   int p = timePrefix(line, sizeof(line));
   if (p < 0 || p >= (int)sizeof(line))
     p = 0;
@@ -496,7 +504,7 @@ void diagBegin()
     wdtMode = 1;
   rwdtStart();
   guardModeShadow = 1;
-  xTaskCreatePinnedToCore(guardTask, "loopGuard", 2048, nullptr, 3, nullptr, 0); // core 0, the loop runs on core 1
+  xTaskCreatePinnedToCore(guardTask, "loopGuard", 2048, nullptr, 3, &guardTaskHandle, 0); // core 0, the loop runs on core 1
 }
 
 void diagBootStage(const char *stage)
@@ -665,11 +673,14 @@ void diagLoop()
   if (now - lastHealthMs >= HEALTH_EVERY_MS)
   {
     lastHealthMs = now;
-    diagLog("health: up %lu min, heap %u B (min %u, block %u), Wi-Fi %s %d dBm, stack reserve loop %u fetch %u B",
+    diagLog("health: up %lu min, heap %u B (min %u, block %u), Wi-Fi %s %d dBm, stack reserve loop %u fetch %u "
+            "guard %u events %u tiT %u sys_evt %u B",
             (unsigned long)(now / 60000UL), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
             (unsigned)ESP.getMaxAllocHeap(), WiFi.isConnected() ? "OK" : "DOWN",
             WiFi.isConnected() ? (int)WiFi.RSSI() : 0, (unsigned)uxTaskGetStackHighWaterMark(NULL),
-            fetchTaskHandle ? (unsigned)uxTaskGetStackHighWaterMark(fetchTaskHandle) : 0u);
+            fetchTaskHandle ? (unsigned)uxTaskGetStackHighWaterMark(fetchTaskHandle) : 0u,
+            guardTaskHandle ? (unsigned)uxTaskGetStackHighWaterMark(guardTaskHandle) : 0u,
+            stackFree("arduino_events"), stackFree("tiT"), stackFree("sys_evt"));
   }
   if (!dirty)
     return;
@@ -755,6 +766,11 @@ void diagStatus(JsonObject o)
   o["stack_free_loop"] = uxTaskGetStackHighWaterMark(NULL);
   if (fetchTaskHandle)
     o["stack_free_fetch"] = uxTaskGetStackHighWaterMark(fetchTaskHandle);
+  if (guardTaskHandle)
+    o["stack_free_guard"] = uxTaskGetStackHighWaterMark(guardTaskHandle);
+  o["stack_free_events"] = stackFree("arduino_events");
+  o["stack_free_tiT"] = stackFree("tiT");
+  o["stack_free_sys_evt"] = stackFree("sys_evt");
 }
 
 void diagWatchdogStart()

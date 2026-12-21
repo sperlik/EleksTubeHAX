@@ -1002,7 +1002,12 @@ void loop()
   if (time_in_loop < 20)
   {
     // we have free time (loop run took under 20 ms), spend it for loading next image into buffer
-    tfts.LoadNextImage();
+#ifdef INFO_ROTATION
+    // ...but not while the rotation module draws (HH:MM without seconds, weather, BTC): the preloaded
+    // seconds digit is never shown there, and it was ~86 000 needless flash reads a day.
+    if (infoRotation.showingTime() && !infoRotation.drawsTime())
+#endif
+      tfts.LoadNextImage();
 
     // Do we still have extra time? -> normally not in the same loop where image loading was done, but in the next loops
     time_in_loop = millis() - millis_at_top;

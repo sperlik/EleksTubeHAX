@@ -379,6 +379,27 @@ bool TFTs::noteImageFail(const char *filename, const char *reason)
 
 bool TFTs::LoadImageFileIntoBuffer(const char *filename)
 {
+  if (LoadImageFileIntoBufferOnce(filename))
+  {
+    imageFailStreak = 0;
+    return true;
+  }
+  // one more try: the logged read errors were transient (the same file read fine later)
+  const char *firstError = pendingImageError;
+  delay(2);
+  if (LoadImageFileIntoBufferOnce(filename))
+  {
+    imageRetryOk++;
+    strlcpy(imageRetryFile, filename, sizeof(imageRetryFile));
+    strlcpy(imageRetryReason, firstError, sizeof(imageRetryReason));
+    imageFailStreak = 0;
+    return true;
+  }
+  return noteImageFail(filename, pendingImageError);
+}
+
+bool TFTs::LoadImageFileIntoBufferOnce(const char *filename)
+{
   uint32_t StartTime = millis();
 
   fs::File bmpFS;
@@ -394,7 +415,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   {
     Serial.print("File not found: ");
     Serial.println(filename);
-    return noteImageFail(filename, "open failed");
+    return imageError("open failed");
   }
 
   uint32_t seekOffset, headerSize, paletteSize = 0;
@@ -410,7 +431,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
     Serial.print("Can't openfile. Make sure you upload the LittleFS image with BMPs. : ");
     Serial.println(filename);
     bmpFS.close();
-    return noteImageFail(filename, "cannot read");
+    return imageError("cannot read");
   }
 
   if (magic != 0x4D42)
@@ -418,17 +439,32 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
     Serial.print("File not a BMP. Magic: ");
     Serial.println(magic);
     bmpFS.close();
-    return noteImageFail(filename, "not a BMP (bad magic)");
+    return imageError("not a BMP (bad magic)");
   }
 
   read32(bmpFS);              // filesize in bytes
   read32(bmpFS);              // reserved
   seekOffset = read32(bmpFS); // start of bitmap
   headerSize = read32(bmpFS); // header size
-  w = read32(bmpFS);          // width
-  h = read32(bmpFS);          // height
+  const int32_t w32 = (int32_t)read32(bmpFS); // width
+  const int32_t h32 = (int32_t)read32(bmpFS); // height (negative = top-down, not supported)
   read16(bmpFS);              // color planes (must be 1)
   bitDepth = read16(bmpFS);
+
+  // Validate the header before anything is written: a misread header (transient flash read errors were
+  // logged) wrote outside UnpackedImageBuffer or made huge stack buffers -> memory corruption, crashes.
+  if (w32 <= 0 || w32 > TFT_WIDTH || h32 <= 0 || h32 > TFT_HEIGHT)
+  {
+    bmpFS.close();
+    return imageError("bad size in header");
+  }
+  w = (int16_t)w32;
+  h = (int16_t)h32;
+  if (headerSize < 12 || headerSize > 124 || seekOffset < 14 + headerSize || seekOffset >= bmpFS.size())
+  {
+    bmpFS.close();
+    return imageError("bad offsets in header");
+  }
 
   // center image on the display
   int16_t x = (TFT_WIDTH - w) / 2;
@@ -452,7 +488,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   {
     Serial.println("BMP format not recognized.");
     bmpFS.close();
-    return noteImageFail(filename, "BMP format not recognized");
+    return imageError("BMP format not recognized");
   }
 
   uint32_t palette[256];
@@ -464,6 +500,11 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
     paletteSize = read32(bmpFS);
     if (paletteSize == 0)
       paletteSize = pow(2, bitDepth); // if 0, size is 2^bitDepth
+    if (paletteSize > (1UL << bitDepth) || paletteSize > 256)
+    {
+      bmpFS.close();
+      return imageError("bad palette size");
+    }
     bmpFS.seek(14 + headerSize);      // start of color palette
     for (uint16_t i = 0; i < paletteSize; i++)
     {
@@ -474,6 +515,11 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   bmpFS.seek(seekOffset);
 
   uint32_t lineSize = ((bitDepth * w + 31) >> 5) * 4;
+  if (seekOffset + lineSize * (uint32_t)h > bmpFS.size())
+  {
+    bmpFS.close();
+    return imageError("file shorter than its header says");
+  }
   uint8_t lineBuffer[lineSize];
 
   // row is decremented as the BMP image is drawn bottom up
@@ -482,7 +528,7 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
     if (bmpFS.read(lineBuffer, sizeof(lineBuffer)) != sizeof(lineBuffer))
     {
       bmpFS.close();
-      return noteImageFail(filename, "short read (file damaged?)");
+      return imageError("short read (file damaged?)");
     }
     uint8_t *bptr = lineBuffer;
 
@@ -532,7 +578,6 @@ bool TFTs::LoadImageFileIntoBuffer(const char *filename)
   } // row
 
   bmpFS.close();
-  imageFailStreak = 0;
 #ifdef DEBUG_OUTPUT_IMAGES
   Serial.print("img load time: ");
   Serial.println(millis() - StartTime);

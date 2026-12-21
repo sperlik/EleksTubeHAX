@@ -991,7 +991,8 @@ static void sendJson(int code, JsonDocument &doc);
 
 static void watchImageLoads()
 {
-  static uint32_t lastCheckMs = 0, lastLogMs = 0, lastRemountMs = 0, loggedTotal = 0;
+  static uint32_t lastCheckMs = 0, lastLogMs = 0, lastRemountMs = 0, loggedTotal = 0, loggedRetries = 0,
+                  lastRetryLogMs = 0;
   static bool remounted = false;
   const uint32_t now = millis();
   if (now - lastCheckMs < 2000UL)
@@ -1003,6 +1004,13 @@ static void watchImageLoads()
                      tfts.imageFailReason, tfts.imageFailStreak, (unsigned long)tfts.imageFailTotal);
     loggedTotal = tfts.imageFailTotal;
     lastLogMs = now;
+  }
+  if (tfts.imageRetryOk != loggedRetries && (lastRetryLogMs == 0 || now - lastRetryLogMs >= 60000UL))
+  {
+    diagLog("image read failed once, retry OK: %s (%s), %lu retries in total", tfts.imageRetryFile,
+            tfts.imageRetryReason, (unsigned long)tfts.imageRetryOk);
+    loggedRetries = tfts.imageRetryOk;
+    lastRetryLogMs = now;
   }
   if (tfts.imageFailStreak >= 3 && (!remounted || now - lastRemountMs >= 10UL * 60UL * 1000UL))
   {
@@ -1355,6 +1363,7 @@ static void handleStatus()
   doc["build"] = ROTATION_BUILD;
   diagStatus(doc["diag"].to<JsonObject>());
   doc["diag"]["image_failures"] = tfts.imageFailTotal;
+  doc["diag"]["image_retries_ok"] = tfts.imageRetryOk;
   doc["ota"] = esp_ota_get_running_partition() != nullptr &&
                esp_ota_get_running_partition()->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY;
   doc["pin_set"] = settings.pin[0] != 0;
