@@ -49,7 +49,7 @@ InfoRotation infoRotation;
 #define ROT_MIN_SECONDS 3
 #define ROT_MAX_SECONDS 600
 #define WEATHER_REFRESH_MS (10UL * 60UL * 1000UL) // 10 minutes
-#define BTC_REFRESH_MS (2UL * 60UL * 1000UL)      // 2 minutes (each HTTPS download is a TLS handshake)
+#define BTC_REFRESH_MS (5UL * 60UL * 1000UL)      // 5 minutes (the clock pauses ~1-3 s for each download)
 #define RETRY_MS (30UL * 1000UL)                  // after a failed request
 #define DATA_MAX_AGE_MS (60UL * 60UL * 1000UL)    // older data is not shown
 
@@ -232,8 +232,10 @@ static bool httpsGetUnlocked(const String &url, String &body, String &error)
   WiFiClientSecure client;
   client.setInsecure(); // public, read-only data; no certificate bundle on the clock
   HTTPClient http;
-  http.setConnectTimeout(8000);
-  http.setTimeout(10000);
+  // short limits: the download blocks the main loop (worst case ~10 s instead of minutes)
+  client.setHandshakeTimeout(5); // seconds (default 120)
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
   http.setReuse(false);
   if (!http.begin(client, url))
   {
@@ -350,65 +352,68 @@ static void fetchBtc()
   Serial.printf("Rotation: BTC %.0f USD\n", usd);
 }
 
-static void fetchTask(void *)
+// Downloads run in the main loop, strictly one thing at a time (serial, never in parallel with drawing).
+// Every crash with a known activity (15.-22.12.) happened while the old download task on the other core
+// was fetching BTC over HTTPS and the main loop read clock face images from LittleFS.
+static uint32_t lastWeatherTry = 0, lastBtcTry = 0;
+static bool weatherTried = false, btcTried = false;
+static String loggedWeatherError = "~", loggedBtcError = "~"; // log only changes (first result too)
+
+// At most one download per call; true when something was downloaded.
+static bool fetchOne()
 {
-  uint32_t lastWeatherTry = 0, lastBtcTry = 0;
-  bool weatherTried = false, btcTried = false;
-  String loggedWeatherError = "~", loggedBtcError = "~"; // log only changes (first result too)
-  for (;;)
+  if (WiFi.status() != WL_CONNECTED || !settings.enabled)
+    return false;
+  const uint32_t now = millis();
+  if (settings.showWeather)
   {
-    if (WiFi.status() == WL_CONNECTED && settings.enabled)
+    const uint32_t wait = weather.valid ? WEATHER_REFRESH_MS : RETRY_MS;
+    if (weatherRefreshRequested || !weatherTried || now - lastWeatherTry > wait)
     {
-      const uint32_t now = millis();
-      if (settings.showWeather)
+      weatherRefreshRequested = false;
+      weatherTried = true;
+      lastWeatherTry = now;
+      diagCrumb(0, "weather download");
+      fetchWeather();
+      diagCrumb(0, "rotation");
+      char err[48];
+      getFetchError(lastWeatherError, err, sizeof(err));
+      if (loggedWeatherError != err)
       {
-        const uint32_t wait = weather.valid ? WEATHER_REFRESH_MS : RETRY_MS;
-        if (weatherRefreshRequested || !weatherTried || now - lastWeatherTry > wait)
-        {
-          weatherRefreshRequested = false;
-          weatherTried = true;
-          lastWeatherTry = now;
-          diagCrumb(1, "weather download");
-          fetchWeather();
-          diagCrumb(1, "waiting");
-          char err[48];
-          getFetchError(lastWeatherError, err, sizeof(err));
-          if (loggedWeatherError != err)
-          {
-            if (err[0])
-              diagLogImportant("weather: ERROR %s", err);
-            else
-              diagLog("weather: OK (%.1f C)", weather.temperature);
-            loggedWeatherError = err;
-          }
-        }
+        if (err[0])
+          diagLogImportant("weather: ERROR %s", err);
+        else
+          diagLog("weather: OK (%.1f C)", weather.temperature);
+        loggedWeatherError = err;
       }
-      if (settings.showBtc)
-      {
-        const uint32_t wait = btc.valid ? BTC_REFRESH_MS : RETRY_MS;
-        if (btcRefreshRequested || !btcTried || millis() - lastBtcTry > wait)
-        {
-          btcRefreshRequested = false;
-          btcTried = true;
-          lastBtcTry = millis();
-          diagCrumb(1, "BTC download");
-          fetchBtc();
-          diagCrumb(1, "waiting");
-          char err[48];
-          getFetchError(lastBtcError, err, sizeof(err));
-          if (loggedBtcError != err)
-          {
-            if (err[0])
-              diagLogImportant("BTC: ERROR %s", err);
-            else
-              diagLog("BTC: OK (%.0f USD)", btc.usd);
-            loggedBtcError = err;
-          }
-        }
-      }
+      return true;
     }
-    vTaskDelay(pdMS_TO_TICKS(1000));
   }
+  if (settings.showBtc)
+  {
+    const uint32_t wait = btc.valid ? BTC_REFRESH_MS : RETRY_MS;
+    if (btcRefreshRequested || !btcTried || now - lastBtcTry > wait)
+    {
+      btcRefreshRequested = false;
+      btcTried = true;
+      lastBtcTry = now;
+      diagCrumb(0, "BTC download");
+      fetchBtc();
+      diagCrumb(0, "rotation");
+      char err[48];
+      getFetchError(lastBtcError, err, sizeof(err));
+      if (loggedBtcError != err)
+      {
+        if (err[0])
+          diagLogImportant("BTC: ERROR %s", err);
+        else
+          diagLog("BTC: OK (%.0f USD)", btc.usd);
+        loggedBtcError = err;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 //----------------------------------------------------------------------------
@@ -1145,6 +1150,27 @@ void InfoRotation::loop(bool menuIdle, bool displaysOn)
     diagCrumb(0, "draw time HH:MM");
     drawTimeNoSeconds(consumeTimeRedraw());
     diagCrumb(0, "rotation");
+  }
+
+  // Download (weather / BTC) right after this pass has drawn, never near a minute change or a screen
+  // switch, so the pause (~1-3 s) does not delay what is shown.
+  {
+    const uint8_t sec = uclock.getSecond();
+    bool safe = sec >= 2 && sec <= 52;
+    if (safe && settings.enabled && menuIdle && displaysOn)
+    {
+      const uint16_t sSec = current == SCREEN_WEATHER ? settings.secWeather
+                            : current == SCREEN_BTC   ? settings.secBtc
+                                                      : settings.seconds;
+      const uint32_t shown = millis() - screenStartMs;
+      safe = shown + 4000UL < (uint32_t)sSec * 1000UL; // at least 4 s until the next screen
+    }
+    if (safe)
+    {
+      diagWatchdogFeed();
+      fetchOne();
+      diagWatchdogFeed();
+    }
   }
 
   if (!settings.enabled || !menuIdle || !displaysOn)
@@ -2280,10 +2306,7 @@ void InfoRotation::begin()
   }
   current = SCREEN_TIME;
   screenStartMs = millis();
-  // 16 kB stack: TLS handshake + HTTPClient + JSON + log formatting (8 kB was suspected of overflowing)
-  TaskHandle_t fetchHandle = nullptr;
-  xTaskCreatePinnedToCore(fetchTask, "rotFetch", 16384, nullptr, 1, &fetchHandle, 0);
-  diagSetFetchTask(fetchHandle);
+  // no download task any more: fetchOne() runs in the main loop (see there)
   Serial.printf("Rotation: %s, %u s, weather %d, btc %d, city %s\n", settings.enabled ? "on" : "off",
                 settings.seconds, settings.showWeather, settings.showBtc, settings.city);
 }

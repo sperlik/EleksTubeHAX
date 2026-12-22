@@ -22,6 +22,10 @@
 #include "SetupPortal.h"
 #include "InfoRotation.h"
 #include "DiagLog.h"
+
+// The HTTPS downloads (weather, BTC) run in loop() now (serial, see InfoRotation.cpp): TLS needs more
+// than the default 8 kB loop stack.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #include "NetLock.h"
 
 #ifdef GEOLOCATION_ENABLED
