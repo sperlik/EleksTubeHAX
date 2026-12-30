@@ -6,6 +6,8 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <esp_core_dump.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <esp_spi_flash.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -32,6 +34,18 @@
 static const uint32_t DIAG_MAGIC = 0xD1A6C0E2UL; // change whenever DiagRtc changes (old content is dropped)
 static const uint16_t DIAG_BUF = 3584;           // RTC slow memory holds the newest lines
 static const char *DIAG_FILE = "/diag.log";
+// Long-term event log: only important lines (starts, crashes, stalls, errors), survives power cuts,
+// kept for weeks. Written by the main loop only (never from other tasks).
+static const char *EVENTS_FILE = "/events.log";
+static const char *EVENTS_OLD = "/events.old";
+static const size_t EVENTS_MAX = 16384;
+static char evPending[1536];
+static size_t evLen = 0;
+// Flash read check: CRC of the first 64 kB of the running program, read again every 10 min.
+static const uint32_t FLASH_CHECK_EVERY_MS = 10UL * 60UL * 1000UL;
+static const size_t FLASH_CHECK_BYTES = 65536;
+static uint32_t flashCrc = 0, flashChecks = 0, flashMismatches = 0, lastFlashCheckMs = 0;
+static bool flashCrcSet = false;
 static const uint32_t FLUSH_EVERY_MS = 60UL * 60UL * 1000UL; // regular save to flash (was 5 min: fewer flash writes)
 static const uint32_t FLUSH_SOON_MS = 30000UL;               // after an important event (several events -> one write)
 static const uint32_t HEALTH_EVERY_MS = 30UL * 60UL * 1000UL;
@@ -395,6 +409,13 @@ static void vlog(bool important, const char *fmt, va_list ap)
   dirty = true;
   if (important)
   {
+    portENTER_CRITICAL(&diagMux);
+    if (evLen + len < sizeof(evPending))
+    {
+      memcpy(evPending + evLen, line, len);
+      evLen += len;
+    }
+    portEXIT_CRITICAL(&diagMux);
     const uint32_t due = millis() + FLUSH_SOON_MS;
     if (flushDueMs == 0 || (int32_t)(due - flushDueMs) < 0)
       flushDueMs = due ? due : 1;
@@ -617,7 +638,7 @@ void diagFsReady()
   if (resetReason == ESP_RST_PANIC || resetReason == ESP_RST_TASK_WDT || resetReason == ESP_RST_INT_WDT)
     logCoreDumpSummary();
   if (stallText.length() && resetReason != ESP_RST_SW)
-    diagLog("%s", stallText.c_str());
+    diagLogImportant("%s", stallText.c_str());
   if (rtcWasValid)
   {
     char since[24] = "?";
@@ -627,7 +648,7 @@ void diagFsReady()
       snprintf(since, sizeof(since), "%02lu. %02lu:%02lu:%02lu", (unsigned long)(prevLastClock >> 17),
                (unsigned long)(sec / 3600), (unsigned long)(sec / 60 % 60), (unsigned long)(sec % 60));
     }
-    diagLog("before the reset: up %lu s, last loop pass %s; last activity: %s", (unsigned long)prevUptimeS, since,
+    diagLogImportant("before the reset: up %lu s, last loop pass %s; last activity: %s", (unsigned long)prevUptimeS, since,
             prevCrumbText.length() ? prevCrumbText.c_str() : "(other build - unknown)");
   }
   diagLog("setup took %lu s (slowest step: %s, %lu s)", (unsigned long)((millis() - setupStartMs) / 1000UL),
@@ -657,9 +678,98 @@ void diagFlushNow()
   lastFlushMs = millis();
 }
 
+static void writeEvents()
+{
+  char buf[sizeof(evPending)];
+  portENTER_CRITICAL(&diagMux);
+  const size_t n = evLen;
+  memcpy(buf, evPending, n);
+  evLen = 0;
+  portEXIT_CRITICAL(&diagMux);
+  if (!n)
+    return;
+  File f = LittleFS.open(EVENTS_FILE, "a");
+  if (!f)
+    return;
+  const size_t size = f.size();
+  f.write((const uint8_t *)buf, n);
+  f.close();
+  if (size + n > EVENTS_MAX)
+  {
+    LittleFS.remove(EVENTS_OLD);
+    LittleFS.rename(EVENTS_FILE, EVENTS_OLD);
+  }
+}
+
+static uint32_t crcFlash(const esp_partition_t *part, bool &ok, uint32_t &ms)
+{
+  const uint32_t t0 = millis();
+  uint8_t *buf = (uint8_t *)malloc(4096);
+  ok = buf != nullptr;
+  uint32_t h = 2166136261UL; // FNV-1a
+  for (size_t off = 0; ok && off < FLASH_CHECK_BYTES && off < part->size; off += 4096)
+  {
+    if (esp_partition_read(part, off, buf, 4096) != ESP_OK)
+      ok = false;
+    else
+      for (size_t i = 0; i < 4096; i++)
+        h = (h ^ buf[i]) * 16777619UL;
+  }
+  free(buf);
+  ms = millis() - t0;
+  return h;
+}
+
+// Read the same 64 kB of the program again and compare: flash returning wrong data is logged directly.
+static void checkFlash(uint32_t now)
+{
+  if (flashCrcSet && now - lastFlashCheckMs < FLASH_CHECK_EVERY_MS)
+    return;
+  lastFlashCheckMs = now;
+  const esp_partition_t *part = esp_ota_get_running_partition();
+  if (!part)
+    return;
+  bool ok;
+  uint32_t ms;
+  const uint32_t crc = crcFlash(part, ok, ms);
+  if (!ok)
+  {
+    diagLogImportant("FLASH READ ERROR (esp_partition_read failed)");
+    return;
+  }
+  if (!flashCrcSet)
+  {
+    flashCrc = crc;
+    flashCrcSet = true;
+    diagLog("flash check: reference %08lx (%u kB of the program, %lu ms)", (unsigned long)crc,
+            (unsigned)(FLASH_CHECK_BYTES / 1024), (unsigned long)ms);
+    return;
+  }
+  flashChecks++;
+  if (crc != flashCrc)
+  {
+    flashMismatches++;
+    bool ok2;
+    uint32_t ms2;
+    const uint32_t again = crcFlash(part, ok2, ms2);
+    diagLogImportant("FLASH READ MISMATCH #%lu: %08lx instead of %08lx, read again: %08lx (%s), %lu ms",
+                     (unsigned long)flashMismatches, (unsigned long)crc, (unsigned long)flashCrc, (unsigned long)again,
+                     again == flashCrc ? "OK again - transient" : "still wrong", (unsigned long)ms);
+  }
+}
+
 void diagLoop()
 {
   const uint32_t now = millis();
+  checkFlash(now);
+  {
+    static uint32_t lastEvMs = 0;
+    if (evLen && now - lastEvMs >= 5000UL)
+    {
+      lastEvMs = now;
+      writeEvents();
+    }
+  }
   progressMs = now;
   rwdtFeed();
   static uint32_t lastClockMs = 0;
@@ -707,6 +817,31 @@ void diagWifiDisconnected(uint8_t reason)
   if (disconnectsSinceConnect == 0 || disconnectsSinceConnect % 20 == 0)
     diagLogImportant("Wi-Fi disconnected, reason code %u (attempt %u)", reason, disconnectsSinceConnect + 1);
   disconnectsSinceConnect++;
+}
+
+String diagEventsText()
+{
+  String s;
+  for (const char *name : {EVENTS_OLD, EVENTS_FILE})
+  {
+    File f = LittleFS.open(name, "r");
+    if (!f)
+      continue;
+    while (f.available())
+    {
+      char buf[512];
+      const size_t n = f.read((uint8_t *)buf, sizeof(buf) - 1);
+      if (!n)
+        break;
+      for (size_t i = 0; i < n; i++)
+        if (!buf[i])
+          buf[i] = '?';
+      buf[n] = 0;
+      s += buf;
+    }
+    f.close();
+  }
+  return s.length() ? s : String("(no events yet)\n");
 }
 
 String diagLogText()
@@ -761,6 +896,8 @@ void diagStatus(JsonObject o)
   o["activity"] = rtc.crumb[0] ? rtc.crumb[0] : "-";
   o["fetch_activity"] = rtc.crumb[1] ? rtc.crumb[1] : "-";
   o["log_bytes"] = rtc.len;
+  o["flash_checks"] = flashChecks;
+  o["flash_mismatches"] = flashMismatches;
   size_t cdAddr, cdSize;
   o["coredump_bytes"] = diagCoreDumpInfo(cdAddr, cdSize) ? cdSize : 0;
   o["stack_free_loop"] = uxTaskGetStackHighWaterMark(NULL);

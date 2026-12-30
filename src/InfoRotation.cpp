@@ -1296,7 +1296,7 @@ a{color:var(--acc2)}
 <section class="card"><h2>Diagnostika</h2>
 <div class="row"><label>Poslední restart</label><b id="rst">–</b></div>
 <div class="row"><label>Běží</label><b id="upt">–</b></div>
-<div class="row"><a href="/api/log" target="_blank" style="color:var(--acc2)">Otevřít diagnostický log</a><a href="/api/diag" target="_blank" style="color:var(--mut)">JSON</a></div>
+<div class="row"><a href="/api/log" target="_blank" style="color:var(--acc2)">Otevřít diagnostický log</a><a href="/api/events" target="_blank" style="color:var(--acc2)">Historie událostí</a><a href="/api/diag" target="_blank" style="color:var(--mut)">JSON</a></div>
 <div class="row" id="cdrow" style="display:none"><label>Záznam pádu</label><a href="/api/coredump" style="color:var(--acc2)">Stáhnout</a></div>
 <div class="flex"><button class="sec" onclick="fsCheck()">Zkontrolovat soubory</button><button class="sec" onclick="reinitDisp()">Znovu nastavit displeje</button><button onclick="restartClock()">Restartovat hodiny</button></div>
 <div class="msg" id="diagmsg"></div></section>
@@ -2185,6 +2185,11 @@ void InfoRotation::startServerIfPossible()
               String head = "IPSTube " + String(UniqueDeviceName) + ", build " + String(ROTATION_BUILD) + ", up " +
                             String(millis() / 1000UL) + " s, last reset: " + diagResetReason() + "\n----\n";
               server.send(200, "text/plain; charset=utf-8", head + diagLogText()); });
+  server.on("/api/events", HTTP_GET, []()
+            {
+              String head = "IPSTube " + String(UniqueDeviceName) + ", build " + String(ROTATION_BUILD) +
+                            " - important events (starts, crashes, stalls, errors), oldest first\n----\n";
+              server.send(200, "text/plain; charset=utf-8", head + diagEventsText()); });
   server.on("/api/diag", HTTP_GET, []()
             {
               JsonDocument doc;

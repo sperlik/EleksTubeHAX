@@ -27,6 +27,7 @@ void diagWifiConnected(const char *ip, int rssi);
 void diagWifiDisconnected(uint8_t reason);
 
 String diagLogText();
+String diagEventsText(); // long-term log of important events (/api/events)
 void diagSetFetchTask(void *taskHandle); // for the stack reserve in the health line
 bool diagCoreDumpInfo(size_t &addr, size_t &size); // crash dump stored in flash (by the panic handler)
 void diagClear();
