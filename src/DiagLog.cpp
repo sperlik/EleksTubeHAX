@@ -29,7 +29,20 @@
 #if CONFIG_IDF_TARGET_ESP32 && defined(HARDWARE_IPSTUBE_CLOCK)
 #define DIAG_FLASH_40 1
 #include <esp_flash.h>
-#include <hal/spi_flash_hal.h>
+#include <soc/soc.h>
+// Head of spi_flash_hal_context_t (hal/spi_flash_hal.h, fixed layout shared with the ROM). The HAL header itself
+// does not compile as C++, so only the fields used here are mirrored; checked at run time before use.
+struct FlashHostHead
+{
+  const void *driver;   // spi_flash_host_inst_t
+  volatile void *spi;   // SPI1 registers for the main flash
+  int cs_num;
+  uint8_t extra_dummy;
+  uint8_t cs_setup;
+  uint8_t cs_hold;
+  uint8_t reserved2;
+  uint32_t clock_conf;  // SPI clock register value
+};
 #else
 #define DIAG_FLASH_40 0
 #endif
@@ -525,8 +538,13 @@ static void flashTo40MHz()
     snprintf(flashSpeedNote, sizeof(flashSpeedNote), "no flash chip info, unchanged");
     return;
   }
-  spi_flash_hal_context_t *host = (spi_flash_hal_context_t *)chip->host;
-  const uint32_t oldClk = host->clock_conf.val;
+  FlashHostHead *host = (FlashHostHead *)chip->host;
+  if (host->spi != (volatile void *)DR_REG_SPI1_BASE || host->cs_num != 0)
+  {
+    snprintf(flashSpeedNote, sizeof(flashSpeedNote), "host layout unknown, unchanged");
+    return;
+  }
+  const uint32_t oldClk = host->clock_conf;
   const uint8_t oldDummy = host->extra_dummy;
   if (oldClk == CLK_40)
   {
@@ -552,12 +570,12 @@ static void flashTo40MHz()
   const uint32_t viaCache = fnvBytes((const uint8_t *)mapped, n);
   spi_flash_munmap(handle);
   // the extra dummy cycles compensate the GPIO matrix delay in SPI clocks: half as many at half the clock
-  host->clock_conf.val = CLK_40;
+  host->clock_conf = CLK_40;
   host->extra_dummy = oldDummy / 2;
   const bool ok = esp_flash_read(chip, buf, part->address, n) == ESP_OK && fnvBytes(buf, n) == viaCache;
   if (!ok)
   {
-    host->clock_conf.val = oldClk;
+    host->clock_conf = oldClk;
     host->extra_dummy = oldDummy;
   }
   free(buf);
