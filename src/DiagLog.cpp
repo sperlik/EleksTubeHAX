@@ -20,9 +20,20 @@
 #include <soc/rtc.h>
 #include <soc/rtc_cntl_reg.h>
 #include <esp32/clk.h>
+#include <esp32/rom/rtc.h>
 #else
 #define DIAG_HAS_RTC_WDT 0
 #endif
+// IPSTube (classic ESP32): the flash API of this core (LittleFS, NVS, OTA) runs at the 80 MHz the core libraries
+// were compiled with, although the slow flash of this clock is meant to run at 40 MHz (image header, cache).
+#if CONFIG_IDF_TARGET_ESP32 && defined(HARDWARE_IPSTUBE_CLOCK)
+#define DIAG_FLASH_40 1
+#include <esp_flash.h>
+#include <hal/spi_flash_hal.h>
+#else
+#define DIAG_FLASH_40 0
+#endif
+static char flashSpeedNote[64] = "unchanged";
 #include <stdarg.h>
 
 #include "Clock.h"
@@ -31,7 +42,7 @@
 #define ROTATION_BUILD 0
 #endif
 
-static const uint32_t DIAG_MAGIC = 0xD1A6C0E2UL; // change whenever DiagRtc changes (old content is dropped)
+static const uint32_t DIAG_MAGIC = 0xD1A6C0E3UL; // change whenever DiagRtc changes (old content is dropped)
 static const uint16_t DIAG_BUF = 3584;           // RTC slow memory holds the newest lines
 static const char *DIAG_FILE = "/diag.log";
 // Long-term event log: only important lines (starts, crashes, stalls, errors), survives power cuts,
@@ -53,6 +64,7 @@ static const uint32_t WDT_TIMEOUT_S = 120; // also covers the Wi-Fi connect wait
 // Hardware RTC watchdog as a backstop: resets the chip even when both CPU cores are frozen
 // (the task watchdog needs a working interrupt). Longer than the task watchdog, so that one normally reports first.
 static const uint32_t RWDT_TIMEOUT_MS = 180000;
+static const uint32_t RWDT_STAGE1_MS = 30000; // after stage 0: full chip reset (RTC part too)
 // Loop guard: a small task on the other core checks that the main loop keeps moving. It does not need
 // the task watchdog interrupt (which did not reset a clock frozen for hours on 17.12.).
 static const uint32_t GUARD_LOOP_LIMIT_MS = 60000;   // main loop
@@ -79,6 +91,9 @@ struct DiagRtc
   uint32_t guardMaxIdleMs;   // longest loop idle time the guard has seen
   uint8_t guardMode;         // guard mode at that time (0 off, 1 setup, 2 loop)
   uint8_t rwdtOn;            // hardware RTC watchdog enabled (as read from its register)
+  uint32_t rwdtCfg0;         // RTC watchdog config register (stages, enable) as the guard last saw it
+  uint32_t rwdtStage0Ms;     // RTC watchdog stage 0 timeout as the guard last saw it
+  uint32_t clockGapMaxS;     // longest time the RTC clock ran on while the CPU clock (millis) did not
   char buf[DIAG_BUF];
 };
 RTC_NOINIT_ATTR static DiagRtc rtc;
@@ -100,6 +115,7 @@ static uint32_t prevUptimeS = 0; // uptime before the reset (only after a softwa
 static String prevCrumbText;
 static uint32_t prevLastClock = 0;
 static String guardText; // set when the previous reset came from the loop guard
+static String stallText2; // hardware watchdog settings and chip stop of the previous run
 static String stallText; // timing of the previous run's end (crash/watchdog/guard resets)
 static TaskHandle_t fetchTaskHandle = nullptr;
 static TaskHandle_t guardTaskHandle = nullptr;
@@ -199,7 +215,12 @@ static void rwdtStart()
   rtc_wdt_set_length_of_reset_signal(RTC_WDT_SYS_RESET_SIG, RTC_WDT_LENGTH_3_2us);
   rtc_wdt_set_stage(RTC_WDT_STAGE0, RTC_WDT_STAGE_ACTION_RESET_SYSTEM); // keeps RTC memory (the log)
   rtc_wdt_set_time(RTC_WDT_STAGE0, RWDT_TIMEOUT_MS);
+  // second stage: if the system reset did not bring the clock back, reset the whole chip incl. the RTC part
+  rtc_wdt_set_stage(RTC_WDT_STAGE1, RTC_WDT_STAGE_ACTION_RESET_RTC);
+  rtc_wdt_set_time(RTC_WDT_STAGE1, RWDT_STAGE1_MS);
   rtc_wdt_enable();
+  // rtc_wdt_enable() also sets "pause in sleep": the watchdog must keep counting whatever state the chip is in
+  REG_CLR_BIT(RTC_CNTL_WDTCONFIG0_REG, RTC_CNTL_WDT_PAUSE_IN_SLP);
   rtc_wdt_protect_on();
 #endif
 }
@@ -282,14 +303,35 @@ static void guardReset(uint32_t stuckMs)
 
 static void guardTask(void *)
 {
+  uint64_t prevTicks = 0;
+  uint32_t prevMs = 0;
   for (;;)
   {
     vTaskDelay(pdMS_TO_TICKS(2000));
     const uint8_t mode = guardModeShadow;
-    rtc.guardAliveMs = millis();
-    rtc.guardTicks = rtcTicks();
+    const uint32_t nowMs = millis();
+    const uint64_t nowTicks = rtcTicks();
+    // RTC time ran on much longer than the CPU time: the whole chip was stopped (clock or bus) and came back
+    if (prevTicks)
+    {
+      const uint32_t rtcS = ticksToS(prevTicks, nowTicks);
+      const uint32_t cpuS = (nowMs - prevMs) / 1000UL;
+      if (rtcS > cpuS + 5 && rtcS - cpuS > rtc.clockGapMaxS)
+        rtc.clockGapMaxS = rtcS - cpuS;
+    }
+    prevTicks = nowTicks;
+    prevMs = nowMs;
+    rtc.guardAliveMs = nowMs;
+    rtc.guardTicks = nowTicks;
     rtc.guardMode = mode;
     rtc.rwdtOn = rwdtEnabledNow();
+#if DIAG_HAS_RTC_WDT
+    rtc.rwdtCfg0 = REG_READ(RTC_CNTL_WDTCONFIG0_REG);
+    {
+      const uint32_t hz = rtc_clk_slow_freq_get_hz();
+      rtc.rwdtStage0Ms = hz ? (uint32_t)((uint64_t)REG_READ(RTC_CNTL_WDTCONFIG1_REG) * 1000ULL / hz) : 0;
+    }
+#endif
     if (mode == 0)
       continue;
     const uint32_t last = progressMs; // read before millis(): the loop may update it in between
@@ -299,6 +341,16 @@ static void guardTask(void *)
     if (idle > (int32_t)(mode == 1 ? GUARD_SETUP_LIMIT_MS : GUARD_LOOP_LIMIT_MS))
       guardReset((uint32_t)idle);
   }
+}
+
+// raw reset cause of the chip (ESP32: 12 software, 16 RTC watchdog full reset, ...), -1 when unknown
+static int hwResetCode()
+{
+#if DIAG_HAS_RTC_WDT
+  return (int)rtc_get_reset_reason(0);
+#else
+  return -1;
+#endif
 }
 
 const char *diagResetReason()
@@ -447,8 +499,80 @@ void diagCrumb(uint8_t task, const char *what)
   rtc.lastMs = millis();
 }
 
+#if DIAG_FLASH_40
+static uint32_t fnvBytes(const uint8_t *p, size_t n)
+{
+  uint32_t h = 2166136261UL;
+  for (size_t i = 0; i < n; i++)
+  {
+    h ^= p[i];
+    h *= 16777619UL;
+  }
+  return h;
+}
+#endif
+
+// Run the flash API (SPI1) at 40 MHz like the cache. Checked against the same data read through the cache:
+// on any difference the old setting stays. Called first thing in setup(), before anything else uses the flash.
+static void flashTo40MHz()
+{
+#if DIAG_FLASH_40
+  static const uint32_t CLK_40 = 0x00001001UL; // SPI_FLASH_LL_CLKREG_VAL_40MHZ of this core
+  static const uint32_t CLK_80 = 0x80000000UL; // SPI_FLASH_LL_CLKREG_VAL_80MHZ
+  esp_flash_t *chip = esp_flash_default_chip;
+  if (!chip || !chip->host)
+  {
+    snprintf(flashSpeedNote, sizeof(flashSpeedNote), "no flash chip info, unchanged");
+    return;
+  }
+  spi_flash_hal_context_t *host = (spi_flash_hal_context_t *)chip->host;
+  const uint32_t oldClk = host->clock_conf.val;
+  const uint8_t oldDummy = host->extra_dummy;
+  if (oldClk == CLK_40)
+  {
+    snprintf(flashSpeedNote, sizeof(flashSpeedNote), "40 MHz already");
+    return;
+  }
+  if (oldClk != CLK_80)
+  {
+    snprintf(flashSpeedNote, sizeof(flashSpeedNote), "clock %08lx unknown, unchanged", (unsigned long)oldClk);
+    return;
+  }
+  const esp_partition_t *part = esp_ota_get_running_partition();
+  const size_t n = 4096;
+  uint8_t *buf = (uint8_t *)malloc(n);
+  const void *mapped = nullptr;
+  spi_flash_mmap_handle_t handle;
+  if (!part || !buf || spi_flash_mmap(part->address, n, SPI_FLASH_MMAP_DATA, &mapped, &handle) != ESP_OK)
+  {
+    free(buf);
+    snprintf(flashSpeedNote, sizeof(flashSpeedNote), "80 MHz, test not possible");
+    return;
+  }
+  const uint32_t viaCache = fnvBytes((const uint8_t *)mapped, n);
+  spi_flash_munmap(handle);
+  // the extra dummy cycles compensate the GPIO matrix delay in SPI clocks: half as many at half the clock
+  host->clock_conf.val = CLK_40;
+  host->extra_dummy = oldDummy / 2;
+  const bool ok = esp_flash_read(chip, buf, part->address, n) == ESP_OK && fnvBytes(buf, n) == viaCache;
+  if (!ok)
+  {
+    host->clock_conf.val = oldClk;
+    host->extra_dummy = oldDummy;
+  }
+  free(buf);
+  if (ok)
+    snprintf(flashSpeedNote, sizeof(flashSpeedNote), "80 -> 40 MHz (dummy %u -> %u), check OK", (unsigned)oldDummy,
+             (unsigned)(oldDummy / 2));
+  else
+    snprintf(flashSpeedNote, sizeof(flashSpeedNote), "40 MHz check FAILED, kept 80 MHz (dummy %u)",
+             (unsigned)oldDummy);
+#endif
+}
+
 void diagBegin()
 {
+  flashTo40MHz();
   resetReason = esp_reset_reason();
   rtcWasValid = rtc.magic == DIAG_MAGIC && rtc.len <= DIAG_BUF && resetReason != ESP_RST_POWERON &&
                 resetReason != ESP_RST_BROWNOUT;
@@ -466,6 +590,10 @@ void diagBegin()
                (unsigned long)(rtc.guardAliveMs / 1000UL), rtc.guardMode, (unsigned long)(rtc.guardMaxIdleMs / 1000UL),
                rtc.rwdtOn ? "on" : "OFF");
       stallText = tmp;
+      snprintf(tmp, sizeof(tmp), "stall analysis 2: hw watchdog cfg %08lx, stage 0 %lu s, longest chip stop seen %lu s",
+               (unsigned long)rtc.rwdtCfg0, (unsigned long)(rtc.rwdtStage0Ms / 1000UL),
+               (unsigned long)rtc.clockGapMaxS);
+      stallText2 = tmp;
     }
     if (rtc.guardFired == GUARD_MAGIC)
     {
@@ -516,6 +644,7 @@ void diagBegin()
   rtc.loopTicks = rtc.guardTicks = 0;
   rtc.guardAliveMs = rtc.guardMaxIdleMs = 0;
   rtc.guardMode = rtc.rwdtOn = 0;
+  rtc.rwdtCfg0 = rtc.rwdtStage0Ms = rtc.clockGapMaxS = 0;
   setupStartMs = stageStartMs = millis();
   progressMs = millis();
 
@@ -631,14 +760,18 @@ void diagFsReady()
       p.end();
     }
   }
-  diagLogImportant("START build %d, boot #%lu, reset reason: %s, free heap %u B", (int)ROTATION_BUILD,
-                   (unsigned long)bootCount, resetReasonCode(), (unsigned)ESP.getFreeHeap());
+  diagLogImportant("START build %d, boot #%lu, reset reason: %s (hw %d), free heap %u B, flash API: %s",
+                   (int)ROTATION_BUILD, (unsigned long)bootCount, resetReasonCode(), hwResetCode(),
+                   (unsigned)ESP.getFreeHeap(), flashSpeedNote);
   if (guardText.length())
     diagLogImportant("%s", guardText.c_str());
   if (resetReason == ESP_RST_PANIC || resetReason == ESP_RST_TASK_WDT || resetReason == ESP_RST_INT_WDT)
     logCoreDumpSummary();
   if (stallText.length() && resetReason != ESP_RST_SW)
+  {
     diagLogImportant("%s", stallText.c_str());
+    diagLogImportant("%s", stallText2.c_str());
+  }
   if (rtcWasValid)
   {
     char since[24] = "?";
@@ -922,7 +1055,7 @@ void diagWatchdogStart()
   guardModeShadow = 2;
   rwdtStart(); // fed in diagLoop() every loop pass
   diagLog("watchdogs: task %lu s, loop guard %lu s, hw %s", (unsigned long)WDT_TIMEOUT_S,
-          (unsigned long)(GUARD_LOOP_LIMIT_MS / 1000UL), rwdtEnabledNow() ? "on 180 s" : "OFF");
+          (unsigned long)(GUARD_LOOP_LIMIT_MS / 1000UL), rwdtEnabledNow() ? "on 180 s, then full reset after 30 s" : "OFF");
   diagBootStage("running");
 }
 
